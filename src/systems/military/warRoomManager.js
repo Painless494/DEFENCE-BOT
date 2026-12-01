@@ -11,6 +11,7 @@ const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { isLegitimateCounter } = require('../../utils/counterDetector');
 const { getGif, normalizeAttackType } = require('../../utils/attackGifs');
 const logger = require('../../utils/logger');
+const { isExcluded } = require('../../utils/warRoomExclusions');
 
 // Enemy nations inactive this many days are treated as raids/abandoned
 // accounts — we don't want war rooms for those.
@@ -1057,6 +1058,8 @@ async function createPlannedWarRoom(client, guild, guildId, targetNation, planne
 async function addMemberToWarRoom(client, guild, guildId, roomRow, ourDiscordId, ourMemberName, war, isCounter, counterDetail) {
   const channel = guild.channels.cache.get(roomRow.channel_id);
   if (!channel) return;
+  // Removed on purpose with /warroom removemember — don't let live detection add them back
+  if (isExcluded(roomRow.id, war.ourNationId)) return;
   const already = queryOne('SELECT id FROM war_room_members WHERE war_room_id=? AND war_id=?', [roomRow.id, war.id]);
   if (already) return;
 
@@ -1222,6 +1225,8 @@ async function runWarRoomSync(client, guild, guildId, allianceId, { includeOffen
 
       const existingRoom = queryOne('SELECT id FROM war_rooms WHERE guild_id=? AND enemy_nation_id=? AND status=?', [guildId, enemyNation.id, 'active']);
       const existingMemberRow = existingRoom && queryOne('SELECT * FROM war_room_members WHERE war_room_id=? AND war_id=?', [existingRoom.id, war.id]);
+      // Removed on purpose with /warroom removemember — sync must respect that
+      if (existingRoom && !existingMemberRow && isExcluded(existingRoom.id, ourNation.id)) { summary.skipped++; continue; }
 
       if (existingMemberRow) {
         // Already tracked. If they weren't linked to Discord at the time
