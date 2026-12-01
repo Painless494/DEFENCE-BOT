@@ -7,6 +7,7 @@ const { run, queryOne, query } = require('../../utils/database');
 const { isInactiveNation, sendUnifiedWarCard, runWarRoomSync, createPlannedWarRoom, recoverWarRoomChannel, createWatchWarRoom, sendWatchRoomCard } = require('../../systems/military/warRoomManager');
 const { resolveNation, getAllianceMembers } = require('../../utils/pwApi');
 const { getLinkedNation, buildNationToDiscordMap } = require('../../utils/nationLink');
+const { addExclusion, clearExclusion } = require('../../utils/warRoomExclusions');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -47,6 +48,16 @@ module.exports = {
       sub.setName('watch')
         .setDescription('Track ALL active wars of any nation in the game, even non-members')
         .addStringOption(opt => opt.setName('target').setDescription('Nation name, profile link, or ID to watch').setRequired(true))
+    )
+    .addSubcommand(sub =>
+      sub.setName('removemember')
+        .setDescription('Remove a member from THIS war room (they will not be re-added automatically)')
+        .addStringOption(opt => opt.setName('member').setDescription('@mention, Discord name, nation name, or nation ID').setRequired(true))
+    )
+    .addSubcommand(sub =>
+      sub.setName('unwatch')
+        .setDescription('Stop watching a nation and delete its watch room')
+        .addStringOption(opt => opt.setName('target').setDescription('Watched nation name, link, or ID (leave blank inside a watch room to remove that room)'))
     ),
 
   requiredRole: 'military',
@@ -263,6 +274,7 @@ module.exports = {
       // sync's ended-war cleanup, reused here so a manually added member
       // in a regular (non-planned) room gets the same protection without
       // needing an actual declared war.
+      clearExclusion(room.id, resolved.nationId); // adding someone back cancels an earlier removal
       run(`INSERT OR IGNORE INTO war_room_members (war_room_id,discord_user_id,nation_id,nation_name,war_id) VALUES(?,?,?,?,NULL)`,
         [room.id, resolved.discordUserId, resolved.nationId, resolved.nationName]);
 
@@ -274,6 +286,96 @@ module.exports = {
       await sendUnifiedWarCard(interaction.channel, room);
 
       return interaction.editReply(`✅ Added **${resolved.nationName}** to this room.`);
+    }
+
+    // ── REMOVEMEMBER — take a member out of THIS room ─────────
+    if (sub === 'removemember') {
+      await interaction.deferReply({ flags: 64 });
+
+      const room = queryOne(`SELECT * FROM war_rooms WHERE guild_id=? AND channel_id=? AND status='active'`, [interaction.guildId, interaction.channelId]);
+      if (!room) {
+        return interaction.editReply('❌ This channel isn\'t an active war room. Run this inside the war room channel itself.');
+      }
+      if (room.room_type === 'watch') {
+        return interaction.editReply('❌ Watch rooms have no members. Use `/warroom unwatch` to stop watching this nation.');
+      }
+
+      const token = interaction.options.getString('member');
+      const found = await findRoomMember(token, room, interaction.guild);
+      if (found.error) return interaction.editReply(`❌ ${found.error}`);
+
+      const { nationId, name, discordUserId, rows } = found;
+      const remaining = query('SELECT id FROM war_room_members WHERE war_room_id=? AND nation_id!=?', [room.id, nationId]).rows.length;
+      const hasActiveWar = rows.some(r => r.war_id);
+
+      // Removing the LAST member of a room whose war is still running would just
+      // get the room re-created by auto-sync within minutes — say so instead.
+      if (remaining === 0 && hasActiveWar) {
+        return interaction.editReply(
+          `❌ **${name}** is the last member here and is still in an active war with this enemy, so auto-sync would re-create this room straight away.\n` +
+          `Let the war end (the room then closes itself), or turn off auto-sync first with \`/warroom autosync enabled:false\`.`
+        );
+      }
+
+      run('DELETE FROM war_room_members WHERE war_room_id=? AND nation_id=?', [room.id, nationId]);
+      addExclusion(room.id, nationId, interaction.user.id);
+
+      if (discordUserId) {
+        const stillHere = queryOne('SELECT id FROM war_room_members WHERE war_room_id=? AND discord_user_id=?', [room.id, discordUserId]);
+        if (!stillHere) await interaction.channel.permissionOverwrites.delete(discordUserId).catch(() => {});
+      }
+
+      const who = discordUserId ? `<@${discordUserId}>` : `**${name}**`;
+
+      if (remaining === 0) {
+        run(`UPDATE war_rooms SET status='closed' WHERE id=?`, [room.id]);
+        await interaction.channel.send({ content: `🚪 ${who} was removed by <@${interaction.user.id}>.\n🏁 No members left — this room will be deleted in 10 seconds.` }).catch(() => {});
+        const ch = interaction.channel;
+        setTimeout(() => ch.delete().catch(() => {}), 10000);
+        return interaction.editReply(`✅ Removed **${name}**. Nobody was left in the room, so it is being deleted.`);
+      }
+
+      await interaction.channel.send({ content: `🚪 ${who} was removed from this room by <@${interaction.user.id}>.` }).catch(() => {});
+      await sendUnifiedWarCard(interaction.channel, room);
+      return interaction.editReply(
+        `✅ Removed **${name}** from this room. They won't be re-added automatically — use \`/warroom addmember\` if you change your mind.`
+      );
+    }
+
+    // ── UNWATCH — stop watching a nation and delete its watch room ─
+    if (sub === 'unwatch') {
+      await interaction.deferReply({ flags: 64 });
+
+      const targetInput = interaction.options.getString('target');
+      let room = null;
+
+      if (targetInput) {
+        const nation = await resolveNation(targetInput);
+        if (!nation) return interaction.editReply(`❌ Could not find a nation matching "${targetInput}".`);
+        room = queryOne(`SELECT * FROM war_rooms WHERE guild_id=? AND room_type='watch' AND enemy_nation_id=? AND status='active'`,
+          [interaction.guildId, parseInt(nation.id)]);
+      } else {
+        room = queryOne(`SELECT * FROM war_rooms WHERE guild_id=? AND channel_id=? AND room_type='watch' AND status='active'`,
+          [interaction.guildId, interaction.channelId]);
+      }
+
+      if (!room) {
+        const open = query(`SELECT * FROM war_rooms WHERE guild_id=? AND room_type='watch' AND status='active'`, [interaction.guildId]).rows;
+        const list = open.length
+          ? '\n\n**Active watch rooms:**\n' + open.slice(0, 15).map(r => `• <#${r.channel_id}> — ${r.enemy_nation_name}`).join('\n')
+          : '\n\nThere are no active watch rooms.';
+        return interaction.editReply(
+          (targetInput ? `❌ Not watching "${targetInput}".` : '❌ This isn\'t a watch room — run this inside one, or give a nation with `target:`.') + list
+        );
+      }
+
+      run(`UPDATE war_rooms SET status='closed' WHERE id=?`, [room.id]);
+      const ch = interaction.guild.channels.cache.get(room.channel_id);
+      if (ch) {
+        await ch.send({ content: `🔭 Watch on **${room.enemy_nation_name}** was ended by <@${interaction.user.id}> — this channel will be deleted in 10 seconds.` }).catch(() => {});
+        setTimeout(() => ch.delete().catch(() => {}), 10000);
+      }
+      return interaction.editReply(`✅ Stopped watching **${room.enemy_nation_name}**. The watch room is being deleted (you can watch them again anytime with \`/warroom watch\`).`);
     }
 
     // ── WATCH — surveillance room for any nation's wars ──────
@@ -345,4 +447,55 @@ async function resolveAttackerToken(token, guild, guildId, allianceMembers) {
   }
 
   return { error: 'could not match to a Discord member, alliance nation, or any nation in the game' };
+}
+
+
+// Finds which member of THIS room a /warroom removemember token points to.
+// Accepts a @mention, a Discord user ID, a nation ID, a nation name (exact,
+// then partial), or a Discord username/display name — searched only among
+// the room's own members, so there's nothing to look up from the game API.
+async function findRoomMember(token, room, guild) {
+  token = (token || '').trim();
+  if (!token) return { error: 'Give a @mention, nation name, or nation ID.' };
+
+  const members = query('SELECT * FROM war_room_members WHERE war_room_id=?', [room.id]).rows;
+  if (members.length === 0) return { error: 'This room has no members to remove.' };
+
+  const mention = token.match(/^<@!?(\d+)>$/);
+  let matches = [];
+
+  if (mention) {
+    matches = members.filter(m => String(m.discord_user_id) === mention[1]);
+  } else if (/^\d+$/.test(token)) {
+    matches = members.filter(m => String(m.nation_id) === token || String(m.discord_user_id) === token);
+  } else {
+    const t = token.toLowerCase();
+    matches = members.filter(m => (m.nation_name || '').toLowerCase() === t);
+    if (!matches.length) matches = members.filter(m => (m.nation_name || '').toLowerCase().includes(t));
+    if (!matches.length) {
+      for (const m of members) {
+        if (!m.discord_user_id) continue;
+        const gm = guild.members.cache.get(m.discord_user_id) || await guild.members.fetch(m.discord_user_id).catch(() => null);
+        const names = [gm?.displayName, gm?.user?.username].filter(Boolean).map(x => x.toLowerCase());
+        if (names.some(x => x === t || x.includes(t))) matches.push(m);
+      }
+    }
+  }
+
+  const roster = [...new Set(members.map(m => m.nation_name))].join(', ');
+  if (!matches.length) return { error: `Nobody matching **${token}** is in this room. Members here: ${roster}` };
+
+  const nationIds = [...new Set(matches.map(m => String(m.nation_id)))];
+  if (nationIds.length > 1) {
+    return { error: `**${token}** matches more than one member (${[...new Set(matches.map(m => m.nation_name))].join(', ')}). Use their @mention or nation ID.` };
+  }
+
+  const nationId = matches[0].nation_id;
+  const rows = members.filter(m => String(m.nation_id) === nationIds[0]);
+  return {
+    nationId,
+    name: matches[0].nation_name,
+    discordUserId: rows.map(r => r.discord_user_id).find(Boolean) || null,
+    rows,
+  };
 }
