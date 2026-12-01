@@ -1,0 +1,24 @@
+WAR ROOM REMOVAL — what changed in files your developer may also be editing
+==========================================================================
+
+src/systems/military/warRoomManager.js  (5 added lines, nothing else touched)
+  If this file changed since you sent the zip, DON'T overwrite it — add these 3 edits by hand:
+
+  1) After:   const logger = require('../../utils/logger');
+     add:     const { isExcluded } = require('../../utils/warRoomExclusions');
+
+  2) In addMemberToWarRoom(), right after:   if (!channel) return;
+     add:     // Removed on purpose with /warroom removemember — don't let live detection add them back
+              if (isExcluded(roomRow.id, war.ourNationId)) return;
+
+  3) In runWarRoomSync(), right after the line that defines existingMemberRow:
+     add:     // Removed on purpose with /warroom removemember — sync must respect that
+              if (existingRoom && !existingMemberRow && isExcluded(existingRoom.id, ourNation.id)) { summary.skipped++; continue; }
+
+src/commands/military/warroom.js
+  Adds two subcommands (removemember, unwatch), a findRoomMember() helper at the bottom,
+  an import for warRoomExclusions, and one line in the addmember handler:
+     clearExclusion(room.id, resolved.nationId);
+  If this file changed since the zip, re-apply those additions to the newer version.
+
+Everything else in this package is new or a full replacement of beige-only files.
