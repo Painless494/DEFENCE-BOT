@@ -6,6 +6,8 @@
 const { Events, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const logger = require('../utils/logger');
 const { attackerRange, spyAttackerRange } = require('../utils/warRange');
+const { rankCounters, rankedEntries, militaryLine } = require('../utils/counterRanking');
+const { paginateLines } = require('../utils/embedPaging');
 const { checkPermission } = require('../utils/permissions');
 const { run, queryOne } = require('../utils/database');
 const { buildWarButtons, fetchWarData, fetchNationData, sendUnifiedWarCard } = require('../systems/military/warRoomManager');
@@ -105,16 +107,21 @@ async function handleWarCounter(interaction, warId, client) {
     const { min, max } = attackerRange(enemyData.score || 0);
     const eligible = ourMembers
       .filter(m => m.score >= min && m.score <= max && (m.vacation_mode_turns||0) === 0 && (m.offensive_wars_count||0) < 5)
-      .sort((a, b) => (b.aircraft||0) - (a.aircraft||0));
+      .map(m => ({ ...m, openSlots: 5 - (m.offensive_wars_count||0) }));
 
     if (eligible.length === 0) return interaction.editReply('❌ No members in war range with open slots.');
 
-    const lines = eligible.slice(0, 15).map(m => {
+    // Best military match first (planes > tanks > soldiers > ships + recruit capacity) — not aircraft alone
+    const ranked = rankCounters(enemyData, eligible).slice(0, 15);
+    const entries = rankedEntries(ranked, r => {
+      const m = r.member;
       const dId = discordMap.get(m.id) || discordMap.get(String(m.id));
-      return `${dId ? `<@${dId}>` : `**${m.nation_name}**`} — [${m.nation_name}](https://politicsandwar.com/nation/id=${m.id})\n└ Score: ${Math.round(m.score).toLocaleString()} | 👮 ${(m.soldiers||0).toLocaleString()} | 🚗 ${(m.tanks||0).toLocaleString()} | ✈️ ${m.aircraft||0} | 🚢 ${m.ships||0} | Slots: **${5-(m.offensive_wars_count||0)}**`;
+      return `${dId ? `<@${dId}>` : `**${m.nation_name}**`} — [${String(m.nation_name).slice(0, 40)}](https://politicsandwar.com/nation/id=${m.id}) · Match **${r.rating}%**\n└ ${militaryLine(r)} | Slots: **${m.openSlots}**`;
     });
+    const page = paginateLines(entries, 3500)[0];   // stays far below the 4096-char embed limit
+    const shown = page.split('\n').filter(l => l.startsWith('└')).length;
 
-    await interaction.editReply({ embeds: [new EmbedBuilder().setTitle(`⚔️ Counter Options vs ${enemyData.nation_name}`).setColor(0xe74c3c).setDescription(lines.join('\n\n')).addFields({ name: '📏 War Range', value: `${Math.round(min).toLocaleString()} – ${Math.round(max).toLocaleString()}`, inline: true }).setFooter({ text: `${eligible.length} eligible` }).setTimestamp()] });
+    await interaction.editReply({ embeds: [new EmbedBuilder().setTitle(`⚔️ Counter Options vs ${enemyData.nation_name}`).setColor(0xe74c3c).setDescription(page).addFields({ name: '📏 War Range', value: `${Math.round(min).toLocaleString()} – ${Math.round(max).toLocaleString()}`, inline: true }).setFooter({ text: `Showing top ${shown} of ${eligible.length} eligible · ranked by military vs the enemy · /counter find lists everyone` }).setTimestamp()] });
   } catch (err) {
     logger.error(`War counter error: ${err.message}`);
     await interaction.editReply('❌ Something went wrong.').catch(() => {});
