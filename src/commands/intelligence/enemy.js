@@ -6,6 +6,7 @@
 const { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } = require('discord.js');
 const { resolveAlliance, getAllianceMembers } = require('../../utils/pwApi');
 const { calculateNationReadiness, getReadinessWeights, readinessEmoji, PER_CITY } = require('../../utils/mmrCalculator');
+const { buildAllianceReport, buildStatusEmbed } = require('../../systems/intelligence/militaryMonitor');
 const path = require('path');
 const fs   = require('fs');
 const os   = require('os');
@@ -25,6 +26,7 @@ module.exports = {
         .addChoices(
           { name: '📊 Overview (default)', value: 'overview' },
           { name: '🪖 Military breakdown', value: 'military' },
+          { name: '📈 Build-up check (alliance-wide)', value: 'buildup' },
           { name: '📋 Full member list (CSV)', value: 'members' },
         )
     ),
@@ -54,6 +56,12 @@ module.exports = {
 
     if (members.length === 0) {
       return interaction.editReply(`❌ No members found for **${alliance.name}**.`);
+    }
+
+    // Alliance-wide build-up picture (compares against the bot's own 24h snapshots)
+    if (view === 'buildup') {
+      const { analysis, history } = buildAllianceReport(members);
+      return interaction.editReply({ content: '', embeds: [buildStatusEmbed({ allianceId: alliance.id, allianceName: alliance.name, analysis, history })] });
     }
 
     const activeMembers  = members.filter(m => m.vacation_mode_turns === 0);

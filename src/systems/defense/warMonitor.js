@@ -10,6 +10,7 @@ const { pwQuery, getAllianceMembers, MEMBER_POSITIONS } = require('../../utils/p
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { isLegitimateCounter, syncTreatiesFromPW } = require('../../utils/counterDetector');
 const { removeMemberFromWarRoom, isInactiveNation, daysSinceActive, closeWarRoomForInactivity, getWatchedNationWars } = require('../military/warRoomManager');
+const { attackerRange } = require('../../utils/warRange');
 const logger = require('../../utils/logger');
 
 const checking       = new Set();
@@ -153,9 +154,8 @@ async function sendDefenseAlert(channel, guildId, war, defender, attacker, defDi
     const ping       = roleRow ? `<@&${roleRow.discord_role_id}>` : '';
     const defMention = defDiscordId ? `<@${defDiscordId}>` : `**${defender.nation_name}**`;
 
-    // War range: member.score must be within attacker.score/1.5 to attacker.score/0.75
-    const minScore = (attacker.score || 0) / 1.5;
-    const maxScore = (attacker.score || 0) / 0.75;
+    // War range (-25% to +150%): member.score within [attacker/2.5, attacker/0.75]
+    const { min: minScore, max: maxScore } = attackerRange(attacker.score || 0);
     const counters = ourMembers
       .filter(m => m.score >= minScore && m.score <= maxScore && (m.vacation_mode_turns||0) === 0 && (m.offensive_wars_count||0) < 5)
       .sort((a, b) => (5-(b.offensive_wars_count||0)) - (5-(a.offensive_wars_count||0)))

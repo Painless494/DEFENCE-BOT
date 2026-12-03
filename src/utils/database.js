@@ -57,6 +57,7 @@ async function connectDatabase() {
   addDnrTable();
   addWarRoomTables();
   addBeigeSourceTables();
+  addBuildupTables();
   logger.info(`Database ready at: ${DB_PATH}`);
 }
 
@@ -346,7 +347,7 @@ function migrateWarRoomMembersUnique() {
   }
 }
 
-module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable, addBeigeSourceTables };
+module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable, addBeigeSourceTables, addBuildupTables };
 
 // NOTE: This function is appended — new tables added in Phase 6
 // Call addPhase6Tables() from connectDatabase if needed,
@@ -627,5 +628,33 @@ function migrateBeigeSourcesV1() {
     logger.info('Beige sources migration v1 complete (alliance targets + DM preferences imported).');
   } catch (err) {
     logger.error(`migrateBeigeSourcesV1: ${err.message}`);
+  }
+}
+
+
+// ============================================================
+// ALLIANCE BUILD-UP ALERT STATE (additive)
+// One row per guild + enemy alliance + direction ('up' build-up /
+// 'down' mass loss). Remembers the last alert level so a big build-up is
+// announced once when it appears or gets worse — not every 15 minutes.
+// ============================================================
+function addBuildupTables() {
+  if (!db) return;
+  try {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS buildup_alert_state (
+        guild_id TEXT NOT NULL,
+        alliance_id INTEGER NOT NULL,
+        direction TEXT NOT NULL,
+        level INTEGER NOT NULL DEFAULT 0,
+        last_alert_at INTEGER DEFAULT 0,
+        last_high_at INTEGER DEFAULT 0,
+        PRIMARY KEY (guild_id, alliance_id, direction)
+      );
+      CREATE INDEX IF NOT EXISTS idx_military_snapshots_nation_time
+        ON military_snapshots(nation_id, recorded_at);
+    `);
+  } catch (err) {
+    logger.error(`addBuildupTables: ${err.message}`);
   }
 }

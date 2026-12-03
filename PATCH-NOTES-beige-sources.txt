@@ -49,3 +49,43 @@ NEW FILES
   across embeds (<=2800 chars each) and, when needed, follow-up messages, so
   Discord's limits (4096/description, 6000 chars + 10 embeds per message)
   are never exceeded.
+
+
+======================================================================
+ROUND 2 — RANGES, ALLIANCE BUILD-UP ALERTS, TREATIES, COALITION COMPARE
+======================================================================
+
+A. WAR / SPY RANGE (one rule everywhere)
+   War range  = -25% .. +150% of YOUR score  = 0.75x .. 2.5x
+   Spy range  = -60% .. +150% of YOUR score  = 0.40x .. 2.5x  (official PWPedia)
+   Five places still used the old 75%-150% rule and hid eligible members:
+   /counter find, /nation (war range panel), /targets, the war monitor's
+   "Counter options" alert and the Counter button. All now use
+   src/utils/warRange.js (attackerRange / targetRange / spyAttackerRange).
+
+B. ENEMY ALLIANCE BUILD-UP (src/utils/buildupAnalysis.js, militaryMonitor.js)
+   Each member gets one number: MMR FILL % (soldiers/tanks/aircraft/ships
+   vs capacity for its cities). A member "built up" if fill rose >= 3
+   points in ~24h. Alliance alert only when many do it together:
+        🟡 ELEVATED >=25% of members and >=5   🟠 HIGH >=40% and >=8
+        🔴 CRITICAL >=60% and >=12   (HIGH/CRITICAL ping the military role)
+   Same rule reversed = mass LOSS (no ping). Announced once, again only on
+   escalation, or as a reminder after 12h. Alert includes a text graph.
+   Individually watched nations (/watch nation) keep their own per-nation
+   alerts; ordinary enemy members no longer produce per-nation noise.
+   New: /enemy view:Build-up check.  New table: buildup_alert_state.
+
+C. TREATIES
+   Root cause: the hourly in-game sync only added/updated rows and never
+   removed cancelled treaties. It now mirrors the game (and never deletes on
+   an API failure). /treaty list and /treaty check refresh live. Hand-typed
+   records are kept but shown under "Manual records — NOT in-game";
+   /treaty cleanup deletes them. MDoAP/ODoAP/PIAT/NPT are recognised
+   (MDoAP was previously stored under a spelling counter-detection missed).
+
+D. /coalition compare
+   Only compares nations that can fight each other (either side can declare
+   on the other), lists who was left out, and shows head-to-head bars plus a
+   score-band breakdown. "No overlap" is reported instead of a fake result.
+
+TESTS: npm test (Node 22+) — 6 suites, no dependencies needed.

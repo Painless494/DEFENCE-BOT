@@ -7,6 +7,7 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query, queryOne } = require('../../utils/database');
 const { pwQuery, getAllianceMembers } = require('../../utils/pwApi');
+const { attackerRange } = require('../../utils/warRange');
 
 // Score a nation as an attack target (higher = better target)
 function scoreTarget(nation, ourMembers) {
@@ -25,9 +26,8 @@ function scoreTarget(nation, ourMembers) {
   score += Math.min(nation.num_cities * 2, 30);
 
   // How many of our members can hit them?
-  // War range: member.score must be within nation.score/1.5 to nation.score/0.75
-  const minScore = nation.score / 1.5;
-  const maxScore = nation.score / 0.75;
+  // War range (-25% to +150%): member.score within [nation/2.5, nation/0.75]
+  const { min: minScore, max: maxScore } = attackerRange(nation.score);
   const eligible = ourMembers.filter(m =>
     m.score >= minScore && m.score <= maxScore &&
     m.vacation_mode_turns === 0 && m.offensive_wars_count < 5

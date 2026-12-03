@@ -12,6 +12,8 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 const { resolveAlliance, getAllianceMembers } = require('../../utils/pwApi');
+const { compareCoalitions, renderHeadToHead, renderBands } = require('../../utils/coalitionCompare');
+const { WAR_RANGE_LABEL } = require('../../utils/warRange');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -58,7 +60,7 @@ module.exports = {
 
     .addSubcommand(sub =>
       sub.setName('compare')
-        .setDescription('Compare our coalition vs enemy coalition military strength')
+        .setDescription('Compare coalitions — only nations that are in war range of each other')
     ),
 
   requiredRole: 'government',
@@ -203,108 +205,78 @@ module.exports = {
     }
 
     // ── COMPARE ──────────────────────────────────────────────
+    // Only nations that could actually fight each other are compared
+    // (war range: -25% to +150% of score). See utils/coalitionCompare.js.
     if (sub === 'compare') {
       await interaction.deferReply();
       await interaction.editReply('⏳ Fetching military data for all coalition members...');
 
       const guildRow = queryOne('SELECT alliance_id FROM guilds WHERE guild_id = ?', [interaction.guildId]);
+      const friendly = query(`SELECT * FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type = 'friendly'`, [interaction.guildId]).rows;
+      const enemies  = query(`SELECT * FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type = 'enemy'`, [interaction.guildId]).rows;
 
-      const friendly = query(
-        `SELECT * FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type = 'friendly'`,
-        [interaction.guildId]
-      ).rows;
-
-      const enemies = query(
-        `SELECT * FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type = 'enemy'`,
-        [interaction.guildId]
-      ).rows;
-
-      // Helper to sum up military across a list of alliances
-      async function sumMilitary(allianceList, includeOurs = false) {
-        const totals = {
-          members: 0, score: 0, cities: 0,
-          soldiers: 0, tanks: 0, aircraft: 0,
-          ships: 0, missiles: 0, nukes: 0,
-          offWars: 0, defWars: 0,
-          names: [],
-        };
-
-        const ids = [...allianceList.map(a => a.alliance_id)];
-        if (includeOurs && guildRow?.alliance_id) ids.push(guildRow.alliance_id);
-
-        for (const id of ids) {
-          try {
-            const members = await getAllianceMembers(id);
-            totals.members   += members.length;
-            totals.score     += members.reduce((s, m) => s + (m.score     || 0), 0);
-            totals.cities    += members.reduce((s, m) => s + (m.num_cities|| 0), 0);
-            totals.soldiers  += members.reduce((s, m) => s + (m.soldiers  || 0), 0);
-            totals.tanks     += members.reduce((s, m) => s + (m.tanks     || 0), 0);
-            totals.aircraft  += members.reduce((s, m) => s + (m.aircraft  || 0), 0);
-            totals.ships     += members.reduce((s, m) => s + (m.ships     || 0), 0);
-            totals.missiles  += members.reduce((s, m) => s + (m.missiles  || 0), 0);
-            totals.nukes     += members.reduce((s, m) => s + (m.nukes     || 0), 0);
-            totals.offWars   += members.reduce((s, m) => s + (m.offensive_wars_count || 0), 0);
-            totals.defWars   += members.reduce((s, m) => s + (m.defensive_wars_count || 0), 0);
-          } catch { /* skip if fetch fails */ }
-        }
-        return totals;
+      if (enemies.length === 0) {
+        return interaction.editReply('❌ No enemy alliances in the coalition list. Add some with `/coalition add … side:Enemy side`.');
       }
 
-      const [ourTotals, enemyTotals] = await Promise.all([
-        sumMilitary(friendly, true),  // friendly + our own alliance
-        sumMilitary(enemies,  false),
-      ]);
+      const failed = [];
+      async function collect(ids) {
+        const out = [];
+        for (const id of ids) {
+          try { out.push(...await getAllianceMembers(id)); }
+          catch { failed.push(id); }
+        }
+        return out;
+      }
+      const ourIds = [...friendly.map(a => a.alliance_id)];
+      if (guildRow?.alliance_id) ourIds.push(guildRow.alliance_id);
+      const [ours, theirs] = await Promise.all([collect(ourIds), collect(enemies.map(a => a.alliance_id))]);
 
-      // Comparison helper
-      const cmp = (ours, theirs) => {
-        const diff = ours - theirs;
-        if (diff > 0) return `✅ +${diff.toLocaleString()} advantage`;
-        if (diff < 0) return `❌ ${diff.toLocaleString()} deficit`;
-        return '⚖️ Equal';
-      };
-
-      const ourAllianceCount   = friendly.length + (guildRow?.alliance_id ? 1 : 0);
-      const enemyAllianceCount = enemies.length;
+      const c = compareCoalitions(ours, theirs);
+      const x = c.excluded;
 
       const embed = new EmbedBuilder()
-        .setTitle('⚖️ Coalition Military Comparison')
+        .setTitle('⚖️ Coalition Comparison — war-range matched')
         .setColor(0x8e44ad)
+        .setDescription(
+          `Only nations that could actually fight each other are compared (war range ${WAR_RANGE_LABEL}). ` +
+          'Nations out of range of every opponent are left out, because their units can never meet.')
         .addFields(
           {
-            name: '🏳️ Our Coalition',
-            value: `${ourAllianceCount} alliance(s) | **${ourTotals.members}** members | Score: **${Math.round(ourTotals.score).toLocaleString()}**`,
+            name: '🏳️ Our side — in range',
+            value: `**${c.ours.members}** of ${x.oursTotal - x.oursVacation} active members
+` +
+                   `${x.oursOutOfRange} out of range · ${x.oursVacation} on vacation`,
             inline: true,
           },
           {
-            name: '🏴 Enemy Coalition',
-            value: `${enemyAllianceCount} alliance(s) | **${enemyTotals.members}** members | Score: **${Math.round(enemyTotals.score).toLocaleString()}**`,
+            name: '🏴 Enemy — in range',
+            value: `**${c.theirs.members}** of ${x.theirsTotal - x.theirsVacation} active members
+` +
+                   `${x.theirsOutOfRange} out of range · ${x.theirsVacation} on vacation`,
             inline: true,
-          },
-          { name: '\u200b', value: '\u200b', inline: false },
-          {
-            name: '⚔️ Head-to-Head Comparison',
-            value: [
-              `👮 Soldiers:  **${ourTotals.soldiers.toLocaleString()}** vs **${enemyTotals.soldiers.toLocaleString()}** — ${cmp(ourTotals.soldiers, enemyTotals.soldiers)}`,
-              `🚗 Tanks:     **${ourTotals.tanks.toLocaleString()}** vs **${enemyTotals.tanks.toLocaleString()}** — ${cmp(ourTotals.tanks, enemyTotals.tanks)}`,
-              `✈️ Aircraft:  **${ourTotals.aircraft.toLocaleString()}** vs **${enemyTotals.aircraft.toLocaleString()}** — ${cmp(ourTotals.aircraft, enemyTotals.aircraft)}`,
-              `🚢 Ships:     **${ourTotals.ships.toLocaleString()}** vs **${enemyTotals.ships.toLocaleString()}** — ${cmp(ourTotals.ships, enemyTotals.ships)}`,
-              `🚀 Missiles:  **${ourTotals.missiles}** vs **${enemyTotals.missiles}** — ${cmp(ourTotals.missiles, enemyTotals.missiles)}`,
-              `☢️ Nukes:     **${ourTotals.nukes}** vs **${enemyTotals.nukes}** — ${cmp(ourTotals.nukes, enemyTotals.nukes)}`,
-              `🏙️ Cities:    **${ourTotals.cities.toLocaleString()}** vs **${enemyTotals.cities.toLocaleString()}** — ${cmp(ourTotals.cities, enemyTotals.cities)}`,
-            ].join('\n'),
-            inline: false,
-          },
-          {
-            name: '⚔️ Active Wars',
-            value:
-              `Our side attacking: **${ourTotals.offWars}** | Defending: **${ourTotals.defWars}**\n` +
-              `Enemy attacking: **${enemyTotals.offWars}** | Defending: **${enemyTotals.defWars}**`,
-            inline: false,
           },
         )
-        .setFooter({ text: 'Use /coalition add to add more alliances to either side' })
         .setTimestamp();
+
+      if (!c.hasOverlap) {
+        embed.addFields({
+          name: '⚠️ No overlap',
+          value: 'None of the two coalitions\' active members are in war range of each other, so there is nothing meaningful to compare. ' +
+                 'They are on different score levels.',
+        });
+      } else {
+        embed.addFields(
+          { name: '⚔️ Head-to-head (in-range forces only) — bar = our share', value: '```\n' + renderHeadToHead(c) + '\n```' },
+          { name: '📊 By score band — members ours v theirs · bar = our aircraft share', value: '```\n' + renderBands(c) + '\n```' },
+          {
+            name: '🚀 Strategic & wars (in range)',
+            value: `Missiles **${c.ours.missiles}** vs **${c.theirs.missiles}** · Nukes **${c.ours.nukes}** vs **${c.theirs.nukes}**\n` +
+                   `Wars — ours attacking **${c.ours.offWars}** / defending **${c.ours.defWars}** · theirs attacking **${c.theirs.offWars}** / defending **${c.theirs.defWars}**`,
+          },
+        );
+      }
+      embed.setFooter({ text: failed.length ? `⚠️ ${failed.length} alliance(s) could not be fetched — results are partial` : 'Add more alliances with /coalition add' });
 
       return interaction.editReply({ content: '', embeds: [embed] });
     }

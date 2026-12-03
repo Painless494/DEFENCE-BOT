@@ -1,23 +1,80 @@
 // ============================================================
 // src/commands/intelligence/treaty.js
-// /treaty — Track treaties with other alliances
-// (MDP, ODP, Protectorate, NAP, etc.)
+// /treaty — Treaties with other alliances
+//
+// IN-GAME TREATIES ARE SYNCED AUTOMATICALLY from Politics & War and are the
+// source of truth: /treaty list and /treaty check refresh from the game, and a
+// treaty that was cancelled in-game disappears from the list.
+// /treaty add records a MANUAL note/agreement (e.g. a trade deal) — those are
+// shown in their own section and are never presented as in-game treaties.
 // ============================================================
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 const { resolveAlliance } = require('../../utils/pwApi');
+const { syncTreatiesFromPW, GAME_SOURCE } = require('../../utils/counterDetector');
+const { paginateLines, packEmbedMessages } = require('../../utils/embedPaging');
 
 const TREATY_TYPES = {
   MDP:           { emoji: '🛡️', label: 'Mutual Defense Pact' },
   ODP:           { emoji: '⚔️', label: 'Optional Defense Pact' },
   MDOAP:         { emoji: '🤝', label: 'Mutual Defense & Optional Aggression Pact' },
+  ODOAP:         { emoji: '⚔️', label: 'Optional Defense & Optional Aggression Pact' },
+  PIAT:          { emoji: '🕵️', label: 'Peace, Intelligence & Aid Treaty' },
+  NPT:           { emoji: '☮️', label: 'Non-Proliferation Treaty' },
   PROTECTORATE:  { emoji: '👑', label: 'Protectorate' },
   NAP:           { emoji: '🕊️', label: 'Non-Aggression Pact' },
   EXTENDED_NAP:  { emoji: '🕊️', label: 'Extended Non-Aggression Pact' },
   TRADE:         { emoji: '💰', label: 'Trade Agreement' },
   INTELLIGENCE:  { emoji: '🕵️', label: 'Intelligence Sharing' },
 };
+
+// Refreshes from the game; returns { ok, ourAllianceId }
+async function refreshFromGame(guildId) {
+  const g = queryOne('SELECT alliance_id FROM guilds WHERE guild_id = ?', [guildId]);
+  if (!g?.alliance_id) return { ok: false, ourAllianceId: null, noAlliance: true };
+  const res = await syncTreatiesFromPW(guildId, g.alliance_id);
+  return { ok: res.ok, ourAllianceId: g.alliance_id, removed: res.removed || 0 };
+}
+
+const isGame = t => t.added_by === GAME_SOURCE;
+
+function treatyLine(t, withNotes = true) {
+  const expiryNote = t.expires_at ? ` (expires ${new Date(t.expires_at).toDateString()})` : '';
+  const note = withNotes && t.notes && t.notes !== 'Auto-synced from P&W' ? `\n  └ _${t.notes}_` : '';
+  return `**[${t.alliance_name}](https://politicsandwar.com/alliance/id=${t.alliance_id})**${expiryNote}${note}`;
+}
+
+// Builds embeds for a long list without ever exceeding Discord limits
+function buildListEmbeds({ gameRows, manualRows, syncOk, title }) {
+  const fields = [];
+  const group = rows => {
+    const g = {};
+    for (const t of rows) (g[t.treaty_type] ||= []).push(t);
+    return g;
+  };
+  for (const [type, list] of Object.entries(group(gameRows))) {
+    const info = TREATY_TYPES[type] || { emoji: '📄', label: type };
+    paginateLines(list.map(t => treatyLine(t)), 1000).forEach((text, i) =>
+      fields.push({ name: `${info.emoji} ${info.label} (${list.length})${i ? ' — cont.' : ''}`, value: text }));
+  }
+  if (manualRows.length) {
+    paginateLines(manualRows.map(t => `${(TREATY_TYPES[t.treaty_type] || { emoji: '📄' }).emoji} ${(TREATY_TYPES[t.treaty_type] || { label: t.treaty_type }).label} — ${treatyLine(t)}`), 1000)
+      .forEach((text, i) => fields.push({ name: `📝 Manual records — NOT in-game${i ? ' — cont.' : ''}`, value: text }));
+  }
+
+  const embeds = [];
+  for (let i = 0; i < fields.length; i += 10) {
+    const e = new EmbedBuilder().setColor(0x3498db).addFields(fields.slice(i, i + 10));
+    if (i === 0) e.setTitle(title);
+    embeds.push(e);
+  }
+  if (embeds.length === 0) embeds.push(new EmbedBuilder().setColor(0x3498db).setTitle(title));
+  embeds[embeds.length - 1]
+    .setFooter({ text: syncOk ? '✅ Live from the game' : '⚠️ Could not reach P&W — showing the last synced data' })
+    .setTimestamp();
+  return embeds;
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -26,7 +83,7 @@ module.exports = {
 
     .addSubcommand(sub =>
       sub.setName('add')
-        .setDescription('Record a treaty with another alliance')
+        .setDescription('Record a MANUAL note/agreement (in-game treaties sync automatically)')
         .addStringOption(opt =>
           opt.setName('alliance')
             .setDescription('Alliance name, ID, or P&W link')
@@ -40,7 +97,9 @@ module.exports = {
               { name: '🛡️ MDP — Mutual Defense Pact', value: 'MDP' },
               { name: '⚔️ ODP — Optional Defense Pact', value: 'ODP' },
               { name: '🤝 MDoAP — Mutual Defense & Optional Aggression', value: 'MDOAP' },
+              { name: '⚔️ ODoAP — Optional Defense & Optional Aggression', value: 'ODOAP' },
               { name: '👑 Protectorate', value: 'PROTECTORATE' },
+              { name: '🕵️ PIAT — Peace, Intelligence & Aid', value: 'PIAT' },
               { name: '🕊️ NAP — Non-Aggression Pact', value: 'NAP' },
               { name: '🕊️ Extended NAP', value: 'EXTENDED_NAP' },
               { name: '💰 Trade Agreement', value: 'TRADE' },
@@ -59,7 +118,7 @@ module.exports = {
 
     .addSubcommand(sub =>
       sub.setName('remove')
-        .setDescription('Remove a treaty record')
+        .setDescription('Remove a manual record (in-game treaties are ended in-game)')
         .addStringOption(opt =>
           opt.setName('alliance')
             .setDescription('Alliance name, ID, or P&W link')
@@ -84,7 +143,7 @@ module.exports = {
 
     .addSubcommand(sub =>
       sub.setName('list')
-        .setDescription('Show all tracked treaties')
+        .setDescription('Show our in-game treaties (live) plus any manual records')
         .addStringOption(opt =>
           opt.setName('type')
             .setDescription('Filter by treaty type')
@@ -107,6 +166,11 @@ module.exports = {
             .setDescription('Alliance name, ID, or P&W link')
             .setRequired(true)
         )
+    )
+
+    .addSubcommand(sub =>
+      sub.setName('cleanup')
+        .setDescription('Delete manual records that are NOT active treaties in-game')
     ),
 
   requiredRole: 'government',
@@ -206,6 +270,11 @@ module.exports = {
       if (!existing) {
         return interaction.editReply(`❌ No **${TREATY_TYPES[type].label}** found with **${allianceName}**.`);
       }
+      if (isGame(existing)) {
+        return interaction.editReply(
+          `ℹ️ The **${TREATY_TYPES[type].label}** with **${existing.alliance_name}** is an **active in-game treaty**, so it can only be ended in-game. ` +
+          `Once it is cancelled there, it disappears from this list on its own.`);
+      }
 
       run('DELETE FROM treaties WHERE id = ?', [existing.id]);
       return interaction.editReply(`✅ Removed **${TREATY_TYPES[type].label}** with **${existing.alliance_name}**.`);
@@ -213,47 +282,44 @@ module.exports = {
 
     // ── LIST ─────────────────────────────────────────────────
     if (sub === 'list') {
+      await interaction.deferReply({ flags: 64 });
       const filter = interaction.options.getString('type') || 'all';
+      const sync = await refreshFromGame(interaction.guildId);
 
-      const treaties = filter === 'all'
-        ? query('SELECT * FROM treaties WHERE guild_id = ? ORDER BY treaty_type, alliance_name', [interaction.guildId]).rows
-        : query('SELECT * FROM treaties WHERE guild_id = ? AND treaty_type = ? ORDER BY alliance_name', [interaction.guildId, filter]).rows;
+      const all = query('SELECT * FROM treaties WHERE guild_id = ? ORDER BY treaty_type, alliance_name', [interaction.guildId]).rows;
+      const rows = filter === 'all' ? all : all.filter(t => t.treaty_type === filter);
+      const gameRows = rows.filter(isGame);
+      const manualRows = rows.filter(t => !isGame(t));
 
-      if (treaties.length === 0) {
-        return interaction.reply({
-          content: '📋 No treaties recorded yet. Use `/treaty add` to start tracking.',
-          flags: 64,
-        });
+      if (rows.length === 0) {
+        return interaction.editReply(
+          (sync.ok ? '📋 No treaties with other alliances in-game' : '📋 No treaties on record (and P&W could not be reached to check)') +
+          (filter === 'all' ? '.' : ` of type **${filter}**.`));
       }
 
-      // Group by type
-      const grouped = {};
-      for (const t of treaties) {
-        if (!grouped[t.treaty_type]) grouped[t.treaty_type] = [];
-        grouped[t.treaty_type].push(t);
+      const embeds = buildListEmbeds({
+        gameRows, manualRows, syncOk: sync.ok,
+        title: `🤝 Our Treaties — ${gameRows.length} in-game${manualRows.length ? ` · ${manualRows.length} manual` : ''}`,
+      });
+      const messages = packEmbedMessages(embeds);
+      await interaction.editReply({ content: '', embeds: messages[0] });
+      for (const m of messages.slice(1)) await interaction.followUp({ embeds: m, flags: 64 });
+      return;
+    }
+
+    // ── CLEANUP ──────────────────────────────────────────────
+    if (sub === 'cleanup') {
+      await interaction.deferReply({ flags: 64 });
+      const sync = await refreshFromGame(interaction.guildId);
+      if (!sync.ok) {
+        return interaction.editReply('❌ Could not reach P&W to verify treaties, so nothing was deleted. Try again shortly.');
       }
-
-      const embed = new EmbedBuilder()
-        .setTitle(`🤝 Treaty Network — ${treaties.length} total`)
-        .setColor(0x3498db)
-        .setTimestamp();
-
-      for (const [type, list] of Object.entries(grouped)) {
-        const info = TREATY_TYPES[type] || { emoji: '📄', label: type };
-        const lines = list.map(t => {
-          const expiryNote = t.expires_at ? ` (expires ${new Date(t.expires_at).toDateString()})` : '';
-          return `**[${t.alliance_name}](https://politicsandwar.com/alliance/id=${t.alliance_id})**${expiryNote}` +
-                 (t.notes ? `\n  └ _${t.notes}_` : '');
-        });
-
-        embed.addFields({
-          name: `${info.emoji} ${info.label} (${list.length})`,
-          value: lines.join('\n'),
-          inline: false,
-        });
-      }
-
-      return interaction.reply({ embeds: [embed], flags: 64 });
+      const manual = query('SELECT id, alliance_name, treaty_type FROM treaties WHERE guild_id = ? AND (added_by IS NULL OR added_by != ?)', [interaction.guildId, GAME_SOURCE]).rows;
+      if (manual.length === 0) return interaction.editReply('✅ Nothing to clean up — every record matches an in-game treaty.');
+      for (const m of manual) run('DELETE FROM treaties WHERE id = ?', [m.id]);
+      return interaction.editReply(
+        `🧹 Removed **${manual.length}** manual record(s) that are not active treaties in-game:\n` +
+        manual.slice(0, 20).map(m => `• ${m.alliance_name} — ${(TREATY_TYPES[m.treaty_type] || { label: m.treaty_type }).label}`).join('\n'));
     }
 
     // ── CHECK ────────────────────────────────────────────────
@@ -268,19 +334,22 @@ module.exports = {
         return interaction.editReply(`❌ Could not find alliance **"${input}"**.`);
       }
 
+      const sync = await refreshFromGame(interaction.guildId);
       const treaties = query(
         'SELECT * FROM treaties WHERE guild_id = ? AND alliance_id = ?',
         [interaction.guildId, alliance.id]
       ).rows;
 
       if (treaties.length === 0) {
-        return interaction.editReply(`📋 No treaties on record with **${alliance.name}**.`);
+        return interaction.editReply(`📋 No treaties with **${alliance.name}**${sync.ok ? ' in-game' : ' on record (P&W could not be reached to double-check)'}.`);
       }
 
       const lines = treaties.map(t => {
         const info = TREATY_TYPES[t.treaty_type] || { emoji: '📄', label: t.treaty_type };
-        const expiryNote = t.expires_at ? ` — expires ${new Date(t.expires_at).toDateString()}` : ' — permanent';
-        return `${info.emoji} **${info.label}**${expiryNote}` + (t.notes ? `\n  └ _${t.notes}_` : '');
+        const tag = isGame(t) ? '✅ in-game' : '📝 manual — not in-game';
+        const expiryNote = t.expires_at ? ` — expires ${new Date(t.expires_at).toDateString()}` : '';
+        const note = t.notes && t.notes !== 'Auto-synced from P&W' ? `\n  └ _${t.notes}_` : '';
+        return `${info.emoji} **${info.label}** (${tag})${expiryNote}${note}`;
       });
 
       const embed = new EmbedBuilder()

@@ -8,6 +8,7 @@ const { query, run, queryOne } = require('../../utils/database');
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { resolveNation, getAllianceMembers, getNationWars } = require('../../utils/pwApi');
 const { paginateLines, packEmbedMessages } = require('../../utils/embedPaging');
+const { attackerRange } = require('../../utils/warRange');
 const logger = require('../../utils/logger');
 
 module.exports = {
@@ -75,14 +76,10 @@ module.exports = {
         // Get our members (no applicants)
         const members = await getAllianceMembers(guildRow.alliance_id);
 
-        // War range: a nation can declare on targets whose score is within
-        // 75%-150% of their own. Solved for "which of our members can hit
-        // this specific enemy": member.score must be between
-        // enemy.score/1.5 and enemy.score/0.75. (The previous /1.75 lower
-        // bound didn't correspond to any consistent percentage rule and let
-        // through members who were actually out of real war range.)
-        const minScore = attacker.score / 1.5;
-        const maxScore = attacker.score / 0.75;
+        // War range is -25% to +150% of the ATTACKER's own score (0.75x-2.5x).
+        // Solved for "which of our members can hit this enemy":
+        // member.score must be within [enemy/2.5, enemy/0.75]. (utils/warRange.js)
+        const { min: minScore, max: maxScore } = attackerRange(attacker.score);
 
         const eligible = members.filter(m => {
           if (m.score < minScore || m.score > maxScore) return false;

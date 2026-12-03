@@ -5,6 +5,7 @@
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { resolveNation, pwQuery } = require('../../utils/pwApi');
+const { attackerRange, targetRange } = require('../../utils/warRange');
 const { calculateNationReadiness, getReadinessWeights, readinessEmoji, PER_CITY, MAX_SPIES } = require('../../utils/mmrCalculator');
 
 module.exports = {
@@ -150,15 +151,12 @@ module.exports = {
     }
 
     // ── EMBED 4: WAR RANGE ───────────────────────────────────
-    // War range: a nation can declare on targets within 75%-150% of its
-    // own score. "Who can attack this nation" (score S fixed as target)
-    // needs the attacker's score A such that S is in [0.75A, 1.5A], i.e.
-    // A in [S/1.5, S/0.75] — division. "Who this nation can attack" (S is
-    // the attacker) needs targets directly in [0.75S, 1.5S] — multiplication.
-    // These were previously swapped (and both used a wrong /1.75 ratio).
+    // War range is -25% to +150% of the attacker's score (0.75x-2.5x).
+    // "Who can attack this nation" -> attackerRange(score)  (division)
+    // "Who this nation can attack" -> targetRange(score)    (multiplication)
     const score = nation.score || 0;
-    const minScore = Math.round(score / 1.5);
-    const maxScore = Math.round(score / 0.75);
+    const { min: minScore, max: maxScore } = attackerRange(score);
+    const hit = targetRange(score);
 
     embeds.push(
       new EmbedBuilder()
@@ -167,12 +165,12 @@ module.exports = {
         .addFields(
           {
             name: '🎯 Who can attack this nation',
-            value: `Nations with score between **${minScore.toLocaleString()}** and **${maxScore.toLocaleString()}**`,
+            value: `Nations with score between **${Math.round(minScore).toLocaleString()}** and **${Math.round(maxScore).toLocaleString()}**`,
             inline: false,
           },
           {
             name: '🗡️ Who this nation can attack',
-            value: `Nations with score between **${Math.round(score * 0.75).toLocaleString()}** and **${Math.round(score * 1.5).toLocaleString()}**`,
+            value: `Nations with score between **${Math.round(hit.min).toLocaleString()}** and **${Math.round(hit.max).toLocaleString()}**`,
             inline: false,
           },
           {

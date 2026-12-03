@@ -5,6 +5,7 @@
 
 const { Events, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const logger = require('../utils/logger');
+const { attackerRange, spyAttackerRange } = require('../utils/warRange');
 const { checkPermission } = require('../utils/permissions');
 const { run, queryOne } = require('../utils/database');
 const { buildWarButtons, fetchWarData, fetchNationData, sendUnifiedWarCard } = require('../systems/military/warRoomManager');
@@ -99,9 +100,9 @@ async function handleWarCounter(interaction, warId, client) {
     if (!enemyData) return interaction.editReply('❌ Could not fetch enemy data.');
 
     const discordMap = buildNationToDiscordMap(interaction.guildId);
-    // War range: member.score must be within enemy.score/1.5 to enemy.score/0.75
-    // (target's score within 75%-150% of the member's own score, solved for member.score)
-    const min = (enemyData.score||0) / 1.5, max = (enemyData.score||0) / 0.75;
+    // War range is -25% to +150% of the member's own score; solved for
+    // member.score that is [enemy/2.5, enemy/0.75]  (utils/warRange.js)
+    const { min, max } = attackerRange(enemyData.score || 0);
     const eligible = ourMembers
       .filter(m => m.score >= min && m.score <= max && (m.vacation_mode_turns||0) === 0 && (m.offensive_wars_count||0) < 5)
       .sort((a, b) => (b.aircraft||0) - (a.aircraft||0));
@@ -138,7 +139,7 @@ async function handleWarSpies(interaction, warId, client) {
     // borrow. Since 0.4 and 2.5 are reciprocals, it doesn't matter whether
     // the window is computed from the enemy's score or each member's own —
     // the eligibility check comes out identical either way.
-    const min = (enemyData.score||0) * 0.4, max = (enemyData.score||0) * 2.5;
+    const { min, max } = spyAttackerRange(enemyData.score || 0);
     const enemySpies = enemyData.spies||0;
 
     // Official espionage success formula (Normal Precautions safety level):

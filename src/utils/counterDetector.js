@@ -1,22 +1,79 @@
 const { pwQuery } = require('./pwApi');
 const { query, run, queryOne } = require('./database');
 const logger = require('./logger');
-const COUNTER_TREATY_TYPES = ['MDP', 'MDOAP', 'ODP', 'PROTECTORATE'];
+// Treaty types that mean "an attack on them is an attack we may answer"
+const COUNTER_TREATY_TYPES = ['MDP', 'MDOAP', 'ODP', 'ODOAP', 'PROTECTORATE'];
+const GAME_SOURCE = 'auto-sync';   // rows written by the in-game sync (everything else was typed in by hand)
 
+// The API spells types like "MDoAP" / "Protectorate"; store one canonical form.
+function normalizeTreatyType(raw) {
+  const k = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const known = ['MDP', 'MDOAP', 'ODP', 'ODOAP', 'PROTECTORATE', 'NAP', 'PIAT', 'NPT'];
+  return known.includes(k) ? k : (k || 'UNKNOWN');
+}
+
+// Live treaties of an alliance straight from the game.
+// Returns null when the game could not be reached (so callers never treat an
+// outage as "all treaties were cancelled"), otherwise [{ type, partnerId, partnerName }].
+async function fetchLiveTreaties(allianceId) {
+  const shape = extra => `query T($id:[Int]){alliances(id:$id,first:1){data{treaties{id alliance1_id alliance2_id treaty_type ${extra} alliance1{id name}alliance2{id name}}}}}`;
+  let data = null;
+  // 'approved' filters out pending proposals; fall back to the original, known-good query if the API rejects it
+  for (const extra of ['approved', '']) {
+    try { data = await pwQuery(shape(extra), { id: [parseInt(allianceId)] }); if (data?.alliances) break; }
+    catch (err) { logger.debug(`Treaty query variant failed (${extra || 'base'}): ${err.message}`); data = null; }
+  }
+  const alliance = data?.alliances?.data?.[0];
+  if (!alliance || !Array.isArray(alliance.treaties)) return null;
+
+  const out = [];
+  for (const t of alliance.treaties) {
+    if (t.approved === false) continue;                      // proposal, not a treaty yet
+    const mine = String(t.alliance1_id) === String(allianceId);
+    const partnerId = mine ? t.alliance2_id : t.alliance1_id;
+    const partnerName = mine ? t.alliance2?.name : t.alliance1?.name;
+    if (!partnerId || !partnerName) continue;
+    out.push({ type: normalizeTreatyType(t.treaty_type), partnerId: parseInt(partnerId), partnerName });
+  }
+  return out;
+}
+
+// Makes the treaties table MATCH the game:
+//   - adds / refreshes every live treaty
+//   - REMOVES rows this sync created earlier that are no longer in the game
+//     (this was the bug: ended treaties used to stay on the list forever)
+//   - never touches rows a person typed in (they only get their notes kept)
+// Does nothing at all if the game could not be reached.
 async function syncTreatiesFromPW(guildId, allianceId) {
   try {
-    const data = await pwQuery(`query T($id:[Int]){alliances(id:$id,first:1){data{treaties{id alliance1_id alliance2_id treaty_type alliance1{id name}alliance2{id name}}}}}`, { id: [parseInt(allianceId)] });
-    const treaties = data?.alliances?.data?.[0]?.treaties || [];
-    for (const t of treaties) {
-      const partnerId   = String(t.alliance1_id) === String(allianceId) ? t.alliance2_id   : t.alliance1_id;
-      const partnerName = String(t.alliance1_id) === String(allianceId) ? t.alliance2?.name : t.alliance1?.name;
-      if (!partnerId || !partnerName) continue;
-      const typeMap = { MDP:'MDP', MDOAP:'MDOAP', ODP:'ODP', ODOAP:'MDOAP', Protectorate:'PROTECTORATE', NAP:'NAP' };
-      run(`INSERT INTO treaties (guild_id,alliance_id,alliance_name,treaty_type,notes,added_by) VALUES(?,?,?,?,?,'auto-sync') ON CONFLICT(guild_id,alliance_id,treaty_type) DO UPDATE SET alliance_name=excluded.alliance_name,notes='Auto-synced from P&W'`,
-        [guildId, partnerId, partnerName, typeMap[t.treaty_type]||t.treaty_type, 'Auto-synced from P&W']);
+    const live = await fetchLiveTreaties(allianceId);
+    if (live === null) return { ok: false, live: 0, removed: 0 };
+
+    const liveKeys = new Set(live.map(t => `${t.partnerId}|${t.type}`));
+    for (const t of live) {
+      run(`INSERT INTO treaties (guild_id,alliance_id,alliance_name,treaty_type,notes,added_by) VALUES(?,?,?,?,?,?)
+           ON CONFLICT(guild_id,alliance_id,treaty_type) DO UPDATE SET
+             alliance_name = excluded.alliance_name,
+             added_by = ?,
+             notes = COALESCE(treaties.notes, 'Auto-synced from P&W')`,
+        [guildId, t.partnerId, t.partnerName, t.type, 'Auto-synced from P&W', GAME_SOURCE, GAME_SOURCE]);
     }
-    logger.debug(`Treaty sync: ${treaties.length} treaties for ${allianceId}`);
-  } catch (err) { logger.error(`Treaty sync error: ${err.message}`); }
+
+    let removed = 0;
+    const synced = query('SELECT id, alliance_id, treaty_type FROM treaties WHERE guild_id = ? AND added_by = ?', [guildId, GAME_SOURCE]).rows;
+    for (const row of synced) {
+      if (!liveKeys.has(`${row.alliance_id}|${row.treaty_type}`)) {
+        run('DELETE FROM treaties WHERE id = ?', [row.id]);
+        removed++;
+      }
+    }
+    if (removed) logger.info(`Treaty sync: removed ${removed} treaty/treaties that no longer exist in-game (guild ${guildId})`);
+    logger.debug(`Treaty sync: ${live.length} live treaties for ${allianceId}`);
+    return { ok: true, live: live.length, removed };
+  } catch (err) {
+    logger.error(`Treaty sync error: ${err.message}`);
+    return { ok: false, live: 0, removed: 0 };
+  }
 }
 
 function getTreatyPartnerIds(guildId) {
@@ -43,4 +100,4 @@ async function isLegitimateCounter(guildId, allianceId, targetNationId, targetNa
   } catch (err) { logger.error(`Counter detection error: ${err.message}`); return { isCounter:false, reason:null, detail:null }; }
 }
 
-module.exports = { syncTreatiesFromPW, isLegitimateCounter, getTreatyPartnerIds, COUNTER_TREATY_TYPES };
+module.exports = { syncTreatiesFromPW, fetchLiveTreaties, normalizeTreatyType, isLegitimateCounter, getTreatyPartnerIds, COUNTER_TREATY_TYPES, GAME_SOURCE };

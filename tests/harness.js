@@ -79,6 +79,17 @@ async function fakePwQuery(q, vars) {
   const wrap = list => ({ nations: { data: list, paginatorInfo: { hasMorePages: false } } });
   if (q.includes('BeigeAlliances')) return wrap(world.nations.filter(n => matchAlliance(n, vars.ids)));
   if (q.includes('BeigeNations')) return wrap(world.nations.filter(n => vars.ids.map(String).includes(String(n.id))));
+  if (q.includes('query T(')) {
+    if (world.treatiesDown) return undefined;
+    if (q.includes('approved') && world.rejectApproved) throw new Error('Cannot query field "approved" on type "Treaty"');
+    return { alliances: { data: [{ treaties: world.treaties || [] }] } };
+  }
+  if (q.includes('EnemyMilitary')) {
+    const all = world.nations.filter(n => matchAlliance(n, vars.ids));
+    const start = ((vars.page || 1) - 1) * 500, data = all.slice(start, start + 500);
+    return { nations: { data, paginatorInfo: { hasMorePages: start + 500 < all.length } } };
+  }
+  if (q.includes('WatchedMilitary')) return { nations: { data: world.nations.filter(n => vars.ids.map(String).includes(String(n.id))) } };
   throw new Error('unexpected query in fake pwQuery: ' + q.slice(0, 60));
 }
 const fakePwApi = {
