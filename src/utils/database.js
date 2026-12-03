@@ -56,6 +56,7 @@ async function connectDatabase() {
   addSpyTables();
   addDnrTable();
   addWarRoomTables();
+  addBeigeSourceTables();
   logger.info(`Database ready at: ${DB_PATH}`);
 }
 
@@ -345,7 +346,7 @@ function migrateWarRoomMembersUnique() {
   }
 }
 
-module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable };
+module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable, addBeigeSourceTables };
 
 // NOTE: This function is appended — new tables added in Phase 6
 // Call addPhase6Tables() from connectDatabase if needed,
@@ -528,4 +529,103 @@ function addDnrTable() {
       );
     `);
   } catch (err) { /* already exists */ }
+}
+
+
+// ============================================================
+// BEIGE TRACKING SOURCES (additive — no existing table is altered)
+//
+//   beige_targets       ALLIANCE-wide tracking, controlled by leadership
+//                       (/watch). Deliberately separate from
+//                       alliance_watchlist so that /coalition (which edits
+//                       that table) can never change beige tracking.
+//   beige_subscriptions PERSONAL tracking, owned by one member (/mybeige).
+//   beige_dm_mode       per-member DM preference for ALLIANCE-tracked
+//                       targets: off | assigned | all.
+//                       Personal subscriptions ignore this setting.
+//   beige_dm_sent       per-recipient dedupe: which warnings a person has
+//                       already received for a nation.
+//   beige_migrations    one-time migration markers.
+// ============================================================
+function addBeigeSourceTables() {
+  if (!db) return;
+  try {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS beige_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id INTEGER NOT NULL,
+        target_name TEXT,
+        added_by TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        UNIQUE(guild_id, target_type, target_id)
+      );
+      CREATE TABLE IF NOT EXISTS beige_subscriptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        discord_user_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id INTEGER NOT NULL,
+        target_name TEXT,
+        created_at TEXT DEFAULT (datetime('now')),
+        UNIQUE(guild_id, discord_user_id, target_type, target_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_beige_subs_guild ON beige_subscriptions(guild_id);
+      CREATE TABLE IF NOT EXISTS beige_dm_mode (
+        guild_id TEXT NOT NULL,
+        discord_user_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        updated_at TEXT DEFAULT (datetime('now')),
+        PRIMARY KEY (guild_id, discord_user_id)
+      );
+      CREATE TABLE IF NOT EXISTS beige_dm_sent (
+        guild_id TEXT NOT NULL,
+        nation_id INTEGER NOT NULL,
+        discord_user_id TEXT NOT NULL,
+        alert_interval INTEGER NOT NULL,
+        sent_at INTEGER,
+        PRIMARY KEY (guild_id, nation_id, discord_user_id, alert_interval)
+      );
+      CREATE TABLE IF NOT EXISTS beige_migrations (
+        name TEXT PRIMARY KEY,
+        done_at TEXT DEFAULT (datetime('now'))
+      );
+    `);
+  } catch (err) {
+    logger.error(`addBeigeSourceTables: ${err.message}`);
+    return;
+  }
+  migrateBeigeSourcesV1();
+}
+
+// ONE-TIME: copies what beige alerts used to read implicitly into the new
+// tables so behaviour is unchanged on the day of the upgrade.
+//   - enemy/neutral alliances + watched nations -> beige_targets
+//   - old "/alerts beige on"  -> mode 'all'   (keeps their full firehose)
+//   - old "/alerts beige off" -> mode 'off'
+// Guarded by a marker so it can never re-import anything later (that would
+// let coalition/watchlist edits leak back into beige tracking).
+function migrateBeigeSourcesV1() {
+  try {
+    const done = db.exec(`SELECT 1 FROM beige_migrations WHERE name='sources_v1'`);
+    if (done.length > 0 && done[0].values.length > 0) return;
+
+    db.run(`
+      INSERT OR IGNORE INTO beige_targets (guild_id, target_type, target_id, target_name, added_by)
+        SELECT guild_id, 'alliance', alliance_id, alliance_name, COALESCE(added_by, 'migrated')
+        FROM alliance_watchlist WHERE watchlist_type IN ('enemy','neutral');
+      INSERT OR IGNORE INTO beige_targets (guild_id, target_type, target_id, target_name, added_by)
+        SELECT guild_id, 'nation', nation_id, nation_name, COALESCE(added_by, 'migrated')
+        FROM nation_watchlist;
+      INSERT OR IGNORE INTO beige_dm_mode (guild_id, discord_user_id, mode)
+        SELECT guild_id, discord_user_id, CASE WHEN dm_enabled = 1 THEN 'all' ELSE 'off' END
+        FROM user_alert_preferences WHERE alert_type = 'beige';
+      INSERT INTO beige_migrations (name) VALUES ('sources_v1');
+    `);
+    saveDatabase();
+    logger.info('Beige sources migration v1 complete (alliance targets + DM preferences imported).');
+  } catch (err) {
+    logger.error(`migrateBeigeSourcesV1: ${err.message}`);
+  }
 }

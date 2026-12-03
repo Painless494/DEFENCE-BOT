@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "deploy-commands": "node scripts/deploy-commands.js"
+    "deploy-commands": "node scripts/deploy-commands.js",
+    "test": "node tests/beige.test.js && node tests/counter.test.js"
   },
   "dependencies": {
     "discord.js": "^14.14.1",

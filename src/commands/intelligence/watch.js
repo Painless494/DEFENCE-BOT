@@ -1,11 +1,17 @@
 // ============================================================
 // src/commands/intelligence/watch.js
 // Accepts nation/alliance by ID, name, or P&W URL
+//
+// /watch is also where leadership manages ALLIANCE-WIDE beige tracking:
+// enemy/neutral alliances and watched nations are mirrored into
+// beige_targets. /coalition does NOT touch that list, and members' personal
+// /mybeige lists are separate again.
 // ============================================================
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 const { resolveNation, resolveAlliance } = require('../../utils/pwApi');
+const beigeSources = require('../../systems/beige/beigeSources');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -124,7 +130,8 @@ module.exports = {
           [interaction.guildId, nation.id]
         );
         if (existing) {
-          return interaction.editReply(`⚠️ **${nation.nation_name}** is already on the watchlist.`);
+          beigeSources.addAllianceTarget(interaction.guildId, 'nation', nation.id, nation.nation_name, interaction.user.id);
+          return interaction.editReply(`⚠️ **${nation.nation_name}** is already on the watchlist (alliance beige tracking is on for it).`);
         }
 
         run(
@@ -132,6 +139,8 @@ module.exports = {
            VALUES (?, ?, ?, ?, ?, ?)`,
           [interaction.guildId, nation.id, nation.nation_name, interaction.user.id, priority, notes]
         );
+
+        beigeSources.addAllianceTarget(interaction.guildId, 'nation', nation.id, nation.nation_name, interaction.user.id);
 
         const priorityEmoji = { normal: '🟡', high: '🟠', critical: '🔴' };
         return interaction.editReply(
@@ -186,6 +195,7 @@ module.exports = {
 
         run('DELETE FROM nation_watchlist WHERE guild_id = ? AND nation_id = ?',
           [interaction.guildId, watchlistEntry.nation_id]);
+        beigeSources.removeAllianceTarget(interaction.guildId, 'nation', watchlistEntry.nation_id);
         return interaction.editReply(`✅ Removed **${watchlistEntry.nation_name}** from the watchlist.`);
       }
 
@@ -241,10 +251,17 @@ module.exports = {
         }
 
         const existing = queryOne(
-          'SELECT id FROM alliance_watchlist WHERE guild_id = ? AND alliance_id = ?',
+          'SELECT id, watchlist_type FROM alliance_watchlist WHERE guild_id = ? AND alliance_id = ?',
           [interaction.guildId, alliance.id]
         );
         if (existing) {
+          // Already listed (possibly as a coalition entry). If leadership is
+          // asking for enemy/neutral tracking, make sure beige tracking is on —
+          // without changing how the alliance is classified elsewhere.
+          if (type === 'enemy' || type === 'neutral') {
+            beigeSources.addAllianceTarget(interaction.guildId, 'alliance', alliance.id, alliance.name, interaction.user.id);
+            return interaction.editReply(`⚠️ **${alliance.name}** is already on the watchlist (listed as **${existing.watchlist_type || 'tracked'}**). Alliance-wide beige tracking is now on for it.`);
+          }
           return interaction.editReply(`⚠️ **${alliance.name}** is already on the watchlist.`);
         }
 
@@ -254,11 +271,18 @@ module.exports = {
           [interaction.guildId, alliance.id, alliance.name, type, interaction.user.id, notes]
         );
 
+        const trackBeige = type === 'enemy' || type === 'neutral';
+        if (trackBeige) {
+          beigeSources.addAllianceTarget(interaction.guildId, 'alliance', alliance.id, alliance.name, interaction.user.id);
+        }
+
         const typeEmoji = { enemy: '⚔️', friendly: '🤝', neutral: '⚪' };
         return interaction.editReply(
           `✅ Added **${alliance.name}** (ID: ${alliance.id}) as ${typeEmoji[type]} **${type}**.\n` +
-          `Members: ${alliance.nations?.length || "?"} | Score: ${alliance.score?.toLocaleString()}\n` +
-          `Beige tracking and intelligence monitoring is now active for this alliance.` +
+          `Score: ${alliance.score?.toLocaleString()}\n` +
+          (trackBeige
+            ? `Alliance-wide beige tracking and intelligence monitoring is now active for this alliance.`
+            : `Friendly alliances are not beige-tracked.`) +
           (notes ? `\nNotes: _${notes}_` : '')
         );
       }
@@ -303,6 +327,7 @@ module.exports = {
 
         run('DELETE FROM alliance_watchlist WHERE guild_id = ? AND alliance_id = ?',
           [interaction.guildId, watchlistEntry.alliance_id]);
+        beigeSources.removeAllianceTarget(interaction.guildId, 'alliance', watchlistEntry.alliance_id);
         return interaction.editReply(`✅ Removed **${watchlistEntry.alliance_name}** from the watchlist.`);
       }
 

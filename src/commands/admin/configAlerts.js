@@ -1,28 +1,36 @@
 // ============================================================
 // src/commands/admin/configAlerts.js
-// /alerts — Configure personal alert preferences
+// /alerts — Configure beige alert preferences (DM mode, intervals)
 // /config-alerts — Configure guild-wide alert settings (admin)
 // ============================================================
 
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { run, query, queryOne } = require('../../utils/database');
+const { checkPermission } = require('../../utils/permissions');
+const sources = require('../../systems/beige/beigeSources');
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('alerts')
     .setDescription('Configure alert settings')
 
-    // /alerts beige — personal toggle
+    // /alerts beige mode — how you are DM'd about ALLIANCE-tracked targets
     .addSubcommandGroup(group =>
       group.setName('beige')
         .setDescription('Beige alert preferences')
         .addSubcommand(sub =>
-          sub.setName('on')
-            .setDescription('Enable beige DM alerts for yourself')
-        )
-        .addSubcommand(sub =>
-          sub.setName('off')
-            .setDescription('Disable beige DM alerts for yourself')
+          sub.setName('mode')
+            .setDescription('Choose your DMs for alliance-tracked beige targets (personal /mybeige lists are separate)')
+            .addStringOption(opt =>
+              opt.setName('mode')
+                .setDescription('Which alliance-tracked targets should DM you?')
+                .setRequired(true)
+                .addChoices(
+                  { name: 'ASSIGNED — only targets assigned to me (default)', value: 'assigned' },
+                  { name: 'ALL — every alliance-tracked target (officers)', value: 'all' },
+                  { name: 'OFF — no DMs for alliance-tracked targets', value: 'off' },
+                )
+            )
         )
     )
 
@@ -49,19 +57,23 @@ module.exports = {
     const group = interaction.options.getSubcommandGroup(false);
     const sub = interaction.options.getSubcommand();
 
-    // Personal DM toggle — anyone can use this
+    // Alliance DM mode — anyone can set ASSIGNED/OFF; ALL needs Military+
     if (group === 'beige') {
-      const enabled = sub === 'on' ? 1 : 0;
-      run(
-        `INSERT INTO user_alert_preferences (guild_id, discord_user_id, alert_type, dm_enabled)
-         VALUES (?, ?, 'beige', ?)
-         ON CONFLICT(guild_id, discord_user_id, alert_type) DO UPDATE SET dm_enabled = ?`,
-        [interaction.guildId, interaction.user.id, enabled, enabled]
-      );
+      const mode = interaction.options.getString('mode');
+      if (mode === 'all' && !checkPermission(interaction, 'military')) {
+        return interaction.reply({
+          content: '❌ **ALL** mode is for Military Officers (it DMs you every alliance-tracked target). You can use **ASSIGNED** (only your assigned targets) or **OFF**.\nYour personal `/mybeige` list is separate and always available.',
+          flags: 64,
+        });
+      }
+      sources.setDmMode(interaction.guildId, interaction.user.id, mode);
+      const text = {
+        assigned: '**ASSIGNED** — you\'ll be DM\'d when a target **assigned to you** that the alliance tracks is about to leave beige (and when it does). Stops automatically when the assignment is completed, cancelled or expires.',
+        all:      '**ALL** — you\'ll be DM\'d about **every** alliance-tracked target, regardless of assignment.',
+        off:      '**OFF** — no DMs for alliance-tracked targets.',
+      }[mode];
       return interaction.reply({
-        content: enabled
-          ? '✅ You will now receive beige alerts via DM.'
-          : '✅ You will no longer receive beige alerts via DM.',
+        content: `✅ Alliance beige DMs set to ${text}\n\n⭐ Your personal \`/mybeige\` subscriptions are **not** affected — they always DM you.`,
         flags: 64,
       });
     }
@@ -102,6 +114,8 @@ module.exports = {
         [interaction.guildId]
       );
       const intervals = intervalRow ? JSON.parse(intervalRow.setting_value) : [60, 30, 15, 5];
+      const mode   = sources.getDmMode(interaction.guildId, interaction.user.id);
+      const counts = sources.countUserSubscriptions(interaction.guildId, interaction.user.id);
 
       const embed = new EmbedBuilder()
         .setTitle('🔔 Alert Configuration')
@@ -112,8 +126,18 @@ module.exports = {
             value: intervals.map(i => `• ${i} minutes before expiry`).join('\n'),
           },
           {
-            name: '💡 How to change',
-            value: 'Use `/alerts intervals 60,30,15,5` to set custom intervals.\nUse `/alerts beige on` to receive personal DM alerts.',
+            name: '🛡️ Your DMs for alliance-tracked targets',
+            value: `Mode: **${mode.toUpperCase()}**\n` +
+                   '`ASSIGNED` = only targets assigned to you · `ALL` = every alliance-tracked target (officers) · `OFF` = none\n' +
+                   'Change with `/alerts beige mode`.',
+          },
+          {
+            name: '⭐ Your personal beige list',
+            value: `${counts.nations}/${sources.LIMITS.nations} nations · ${counts.alliances}/${sources.LIMITS.alliances} alliances — always DMs you, independent of the mode above.\nManage with \`/mybeige\`.`,
+          },
+          {
+            name: '💡 Admins',
+            value: 'Use `/alerts intervals 60,30,15,5` to set the warning times.',
           }
         )
         .setTimestamp();

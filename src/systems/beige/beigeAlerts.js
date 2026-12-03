@@ -11,10 +11,15 @@
 //   - Several nations on the same warning/exit = ONE message,
 //     one role ping, instead of a ping storm
 //   - Full military shown (soldiers/tanks/aircraft/ships/missiles/nukes)
+//
+// Two delivery paths share the same embeds:
+//   sendBeigeAlerts — ALLIANCE channel post + military ping
+//   sendBeigeDms    — per-recipient DMs (assigned / ALL mode / personal)
 // ============================================================
 
 const { EmbedBuilder } = require('discord.js');
-const { query, queryOne } = require('../../utils/database');
+const { queryOne } = require('../../utils/database');
+const sources = require('./beigeSources');
 const { getEligibleAttackers, formatTimeRemaining } = require('./beigeTracker');
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const logger = require('../../utils/logger');
@@ -58,12 +63,11 @@ function getAlertChannel(client, guildId, { quiet = false } = {}) {
 // Legacy name
 const getBeigeChannel = (client, guildId) => getAlertChannel(client, guildId, { quiet: true })?.channel || null;
 
-function getDmSubscribers(guildId) {
-  return query(
-    `SELECT discord_user_id FROM user_alert_preferences
-     WHERE guild_id = ? AND alert_type = 'beige' AND dm_enabled = 1`,
-    [guildId]
-  ).rows.map(r => r.discord_user_id);
+// How many members have an explicit DM mode (for /beigestatus)
+function getDmModeCounts(guildId) {
+  const counts = { off: 0, assigned: 0, all: 0 };
+  for (const mode of sources.getDmModes(guildId).values()) counts[mode]++;
+  return counts;
 }
 
 // ── Formatting ───────────────────────────────────────────────
@@ -78,7 +82,7 @@ const milLine = n =>
   `🚢${compact(n.ships)} 🚀${compact(n.missiles)} ☢️${compact(n.nukes)}`;
 const nationUrl = id => `https://politicsandwar.com/nation/id=${id}`;
 
-async function singleEmbed(item, discordMap) {
+async function singleEmbed(item, discordMap, { includeAttackers = true } = {}) {
   const n = item.nation;
   const exitTs = Math.floor(item.exitAt / 1000);
   const isExit = item.kind === 'exit';
@@ -108,6 +112,11 @@ async function singleEmbed(item, discordMap) {
     .setFooter({ text: `Nation ID: ${n.id} • PW Defense Bot` })
     .setTimestamp();
 
+  if (item.reasons?.length) {
+    embed.addFields({ name: '📬 Why you got this', value: item.reasons.map(r => r.label).join('\n').slice(0, 1000) });
+  }
+  if (!includeAttackers) return embed;
+
   const attackers = (await getEligibleAttackers(item.guildId, n.score)).slice(0, 8);
   if (attackers.length) {
     const lines = attackers.map(a => {
@@ -127,7 +136,8 @@ function groupEmbeds(items, title, color) {
     const n = it.nation;
     const ts = Math.floor(it.exitAt / 1000);
     return `**[${n.nation_name}](${nationUrl(n.id)})** · ${n.alliance?.name || 'None'} · NS ${fmt(Math.round(nat(n.score)))} · 🏙️${nat(n.num_cities)}\n` +
-           `${milLine(n)} · ${it.kind === 'exit' ? 'ended' : 'exits'} <t:${ts}:R>`;
+           `${milLine(n)} · ${it.kind === 'exit' ? 'ended' : 'exits'} <t:${ts}:R>` +
+           (it.reasons?.length ? `\n_${it.reasons.map(r => r.label).join(' · ')}_` : '');
   });
   const pages = [];
   let cur = '';
@@ -156,7 +166,6 @@ async function sendBeigeAlerts(client, guildId, items) {
     `SELECT discord_role_id FROM guild_roles WHERE guild_id = ? AND role_type = 'military'`, [guildId]);
   const ping = role ? `<@&${role.discord_role_id}> ` : '';
   const discordMap = buildNationToDiscordMap(guildId);
-  const dmUsers = getDmSubscribers(guildId);
 
   // group: all exits together; warnings per interval
   const groups = new Map();
@@ -196,17 +205,77 @@ async function sendBeigeAlerts(client, guildId, items) {
       delivered.push(...group);
       logger.info(`✅ Beige ${isExit ? 'exit' : `${key.split(':')[1]}min warning`} sent for ${group.map(g => g.nation.nation_name).join(', ')} (guild ${guildId})`);
 
-      // Personal DMs
-      for (const userId of dmUsers) {
-        try {
-          const user = await client.users.fetch(userId);
-          for (const e of embeds) await user.send({ embeds: [e] });
-        } catch { /* DMs closed */ }
-      }
     } catch (err) {
       logger.error(`Failed to send beige alert (${key}) in guild ${guildId}: ${err.message}`);
     }
   }
+  return delivered;
+}
+
+// ── Per-recipient DMs ────────────────────────────────────────
+// items: [{ userId, kind, interval, nation, exitAt, reasons:[{code,label}] }]
+// Each person gets ONE message per event type, even if several of their
+// sources match; the reasons say which ones did. Returns delivered items.
+// A closed-DM error (50007) counts as delivered — retrying would never help.
+async function sendBeigeDms(client, guildId, items) {
+  const delivered = [];
+  const byUser = new Map();
+  for (const it of items) {
+    it.guildId = guildId;
+    if (!byUser.has(it.userId)) byUser.set(it.userId, []);
+    byUser.get(it.userId).push(it);
+  }
+
+  for (const [userId, userItems] of byUser) {
+    let user;
+    try {
+      user = await client.users.fetch(userId);
+    } catch (err) {
+      logger.debug(`Beige DM: cannot fetch user ${userId}: ${err.message}`);
+      if (err.code === 10013) delivered.push(...userItems);   // unknown user — never retry
+      continue;
+    }
+
+    const groups = new Map();
+    for (const it of userItems) {
+      const key = it.kind === 'exit' ? 'exit' : `warn:${it.interval}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(it);
+    }
+
+    for (const [key, group] of groups) {
+      try {
+        const isExit = key === 'exit';
+        let embeds, content;
+        if (group.length === 1) {
+          embeds = [await singleEmbed(group[0], new Map(), { includeAttackers: false })];
+          content = isExit
+            ? `🟢 **${group[0].nation.nation_name} just left beige!**`
+            : `⏳ **${formatTimeRemaining(Math.max(0, (group[0].exitAt - Date.now()) / 60000))} until ${group[0].nation.nation_name}'s beige ends**`;
+        } else {
+          embeds = groupEmbeds(group,
+            isExit ? `🟢 ${group.length} nations just left beige` : `⏳ ${group.length} nations leave beige soon`,
+            isExit ? 0x2ecc71 : 0xf1c40f);
+          content = isExit
+            ? `🟢 **${group.length} nations just left beige!**`
+            : `⏳ **${group.length} nations leave beige within ~${key.split(':')[1]} min**`;
+        }
+        for (let i = 0; i < embeds.length; i++) {
+          if (i === embeds.length - 1) embeds[i].setFooter({ text: 'Change alliance DMs: /alerts beige mode · Your own list: /mybeige list' });
+          await user.send({ content: i === 0 ? content : undefined, embeds: [embeds[i]] });
+        }
+        delivered.push(...group);
+      } catch (err) {
+        if (err.code === 50007) {
+          logger.debug(`Beige DM: ${userId} has DMs closed`);
+          delivered.push(...group);
+        } else {
+          logger.warn(`Beige DM to ${userId} failed (${key}): ${err.message} — will retry next check`);
+        }
+      }
+    }
+  }
+  if (delivered.length) logger.info(`✅ Beige DMs delivered: ${delivered.length} alert(s) to ${new Set(delivered.map(d => d.userId)).size} member(s) (guild ${guildId})`);
   return delivered;
 }
 
@@ -218,6 +287,6 @@ async function sendBeigeAlert(client, guildId, nation, interval) {
 }
 
 module.exports = {
-  sendBeigeAlerts, sendBeigeAlert, getAlertIntervals, getBeigeChannel,
-  getAlertChannel, getDmSubscribers, DEFAULT_INTERVALS,
+  sendBeigeAlerts, sendBeigeDms, sendBeigeAlert, getAlertIntervals, getBeigeChannel,
+  getAlertChannel, getDmModeCounts, DEFAULT_INTERVALS,
 };

@@ -7,6 +7,7 @@ const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, Butt
 const { query, run, queryOne } = require('../../utils/database');
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { resolveNation, getAllianceMembers, getNationWars } = require('../../utils/pwApi');
+const { paginateLines, packEmbedMessages } = require('../../utils/embedPaging');
 const logger = require('../../utils/logger');
 
 module.exports = {
@@ -106,27 +107,44 @@ module.exports = {
           .setTimestamp();
 
         const discordMap = buildNationToDiscordMap(interaction.guildId);
+        const footer = 'Use /counter assign to assign someone | /assign create to assign as a regular target';
+
         if (eligible.length === 0) {
           embed.addFields({ name: '❌ Eligible Counters', value: 'No alliance members are currently in range or have open slots.' });
-        } else {
-          // Each line is ~180 chars worst-case now that military stats are
-          // included, so cap at 5 to stay safely under Discord's hard
-          // 1024-char per-field limit (10 would overflow and error out).
-          const MAX_SHOWN = 5;
-          const lines = eligible.slice(0, MAX_SHOWN).map(m =>
-            `• **[${m.nation_name}](https://politicsandwar.com/nation/id=${m.id})**${discordMap.get(m.id) ? ` <@${discordMap.get(m.id)}>` : ''}\n` +
-            `└ ⭐ ${Math.round(m.score).toLocaleString()} | 👮 ${(m.soldiers||0).toLocaleString()} | 🚗 ${(m.tanks||0).toLocaleString()} | ✈️ ${m.aircraft||0} | 🚢 ${m.ships||0} | 🎯 ${m.openSlots} slot(s)`
-          );
-          let value = lines.join('\n') + (eligible.length > MAX_SHOWN ? `\n_...and ${eligible.length - MAX_SHOWN} more in range_` : '');
-          if (value.length > 1024) value = value.slice(0, 1010) + '\n_(truncated)_';
-          embed.addFields({
-            name: `✅ Eligible Counters (${eligible.length}) — strongest first`,
-            value,
-          });
+          embed.setFooter({ text: footer });
+          return interaction.editReply({ content: '', embeds: [embed] });
         }
 
-        embed.setFooter({ text: `Use /counter assign to assign someone | /assign create to assign as a regular target` });
-        return interaction.editReply({ content: '', embeds: [embed] });
+        // EVERY eligible member is listed. The list is split across as many
+        // embeds (and, if needed, follow-up messages) as it takes so Discord's
+        // limits are never hit: 4096 chars per description, and 6000 chars /
+        // 10 embeds in total per message (see utils/embedPaging.js).
+        embed.addFields({ name: '✅ Eligible Counters', value: `**${eligible.length}** member(s) in range with open slots — strongest first`, inline: false });
+
+        const entries = eligible.map(m => {
+          const name = String(m.nation_name || m.id).slice(0, 40);
+          return `• **[${name}](https://politicsandwar.com/nation/id=${m.id})**${discordMap.get(m.id) ? ` <@${discordMap.get(m.id)}>` : ''}\n` +
+                 `└ ⭐ ${Math.round(m.score).toLocaleString()} | 👮 ${(m.soldiers||0).toLocaleString()} | 🚗 ${(m.tanks||0).toLocaleString()} | ✈️ ${m.aircraft||0} | 🚢 ${m.ships||0} | 🎯 ${m.openSlots} slot(s)`;
+        });
+        const pages = paginateLines(entries);
+        const listEmbeds = pages.map((text, i) => {
+          const e = new EmbedBuilder().setColor(0xe74c3c).setDescription(text);
+          if (pages.length > 1) e.setTitle(`Eligible Counters — page ${i + 1}/${pages.length}`);
+          return e;
+        });
+        listEmbeds[listEmbeds.length - 1].setFooter({ text: footer });
+
+        const messages = packEmbedMessages([embed, ...listEmbeds]);
+        await interaction.editReply({ content: '', embeds: messages[0] });
+        for (const embeds of messages.slice(1)) {
+          try {
+            await interaction.followUp({ embeds });
+          } catch (err) {
+            logger.error(`/counter find follow-up failed: ${err.message}`);
+            break;
+          }
+        }
+        return;
       } catch (err) {
         logger.error(`/counter find error: ${err.stack || err.message}`);
         return interaction.editReply('❌ Something went wrong looking that up. Check the bot logs for details.').catch(() => {});

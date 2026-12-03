@@ -7,11 +7,23 @@
 // It remembers each nation between checks (beige_watch_state table),
 // which is what makes exit detection possible. Exits are never
 // guessed from an API outage or from vacation mode.
+//
+// ONE engine, TWO independent tracking sources:
+//   - ALLIANCE list (leadership, /watch)   -> channel post + military ping,
+//                                             plus DMs to assigned members /
+//                                             members in ALL mode
+//   - PERSONAL lists (members, /mybeige)   -> DM to the owner only
+// A nation is fetched and timed once however many sources track it.
+// Each person gets at most ONE DM per nation per event; if several
+// sources match, the DM lists every reason. Per-person "already sent"
+// state lives in beige_dm_sent, so a late subscriber or newly assigned
+// member never causes anyone else to be re-alerted.
 // ============================================================
 
 const { query, run } = require('../utils/database');
-const { fetchWatchedNations, enrichBeigeData } = require('../systems/beige/beigeTracker');
-const { sendBeigeAlerts, getAlertIntervals } = require('../systems/beige/beigeAlerts');
+const { fetchTrackedNations, enrichBeigeData } = require('../systems/beige/beigeTracker');
+const { sendBeigeAlerts, sendBeigeDms, getAlertIntervals } = require('../systems/beige/beigeAlerts');
+const sources = require('../systems/beige/beigeSources');
 const { beigeExitTime, lastTurnChange } = require('../utils/pwTurns');
 const logger = require('../utils/logger');
 
@@ -58,6 +70,8 @@ const deleteState = (guildId, id) =>
   run('DELETE FROM beige_watch_state WHERE guild_id = ? AND nation_id = ?', [guildId, parseInt(id)]);
 const clearSent = (guildId, id) =>
   run('DELETE FROM beige_alerts_sent WHERE guild_id = ? AND nation_id = ?', [guildId, parseInt(id)]);
+// Forget everything we sent about a nation (channel + every recipient)
+const clearAll = (guildId, id) => { clearSent(guildId, id); sources.clearDmSent(guildId, id); };
 const getSent = (guildId, id) => new Set(
   query('SELECT alert_interval FROM beige_alerts_sent WHERE guild_id = ? AND nation_id = ?',
     [guildId, parseInt(id)]).rows.map(r => r.alert_interval));
@@ -81,11 +95,11 @@ async function processGuildBeige(client, guildId) {
   try {
     ensureTable();
 
-    let nations;
+    let tracked;
     try {
-      nations = await fetchWatchedNations(guildId);
+      tracked = await fetchTrackedNations(guildId);
     } catch (err) {
-      logger.error(`Beige: could not fetch watched nations for guild ${guildId} (${err.message}) — skipping this check, no alerts lost`);
+      logger.error(`Beige: could not fetch tracked nations for guild ${guildId} (${err.message}) — skipping this check, no alerts lost`);
       return;
     }
 
@@ -94,11 +108,24 @@ async function processGuildBeige(client, guildId) {
     const rows      = new Map(query('SELECT * FROM beige_watch_state WHERE guild_id = ?', [guildId])
       .rows.map(r => [String(r.nation_id), r]));
     const seen      = new Set();
-    const outgoing  = [];
+    const channelOut = [];   // alliance channel alerts
+    const dmOut      = [];   // per-recipient DMs
+    const exits      = [];   // exit bookkeeping, finalised after delivery
     let inBeige = 0;
     let nextExit = Infinity;
 
-    for (const n of nations) {
+    // Loaded once per cycle (cheap local queries)
+    const modes    = sources.getDmModes(guildId);
+    const assigned = sources.getAssignedUsersByNation(guildId, new Date(now).toISOString());
+    const recipientsFor = (entry, id) => sources.resolveRecipients({
+      allianceTracked: entry.allianceTracked,
+      assignedUsers:   assigned.get(id),
+      dmModes:         modes,
+      personal:        entry.personal,
+    });
+
+    for (const entry of tracked) {
+      const n     = entry.nation;
       const id    = String(n.id);
       const turns = num(n.beige_turns);
       const vac   = num(n.vacation_mode_turns);
@@ -110,7 +137,10 @@ async function processGuildBeige(client, guildId) {
         let exitAt;
 
         if (!row || num(row.last_turns) <= 0) {
-          // New beige period
+          // New beige period. (Per-recipient DM markers are deliberately NOT
+          // cleared here: a member who subscribed a moment ago already has
+          // their "you're covered up to now" marker, and every path that
+          // ends a period clears them.)
           exitAt = beigeExitTime(turns, now);
           clearSent(guildId, id);
           upsertState(guildId, n, turns, exitAt, now);
@@ -124,7 +154,7 @@ async function processGuildBeige(client, guildId) {
               logger.warn(`Beige: ${n.nation_name} dropped to ${turns} turn(s) ${Math.round(sinceTick / 60000)} min after the expected turn change — turn timing may be off (set PW_TURN_OFFSET_MINUTES)`);
             }
           } else {
-            clearSent(guildId, id); // beige was extended / re-applied
+            clearAll(guildId, id); // beige was extended / re-applied
           }
           exitAt = beigeExitTime(turns, now);
           upsertState(guildId, n, turns, exitAt, now);
@@ -137,14 +167,29 @@ async function processGuildBeige(client, guildId) {
         const minsLeft = (exitAt - now) / 60000;
 
         if (minsLeft >= 1) {
-          const sent = getSent(guildId, id);
-          const due  = intervals.filter(i => minsLeft <= i + TOLERANCE_MIN).sort((a, b) => a - b);
-          if (due.length && due.some(i => !sent.has(i))) {
-            // send only the tightest due warning; mark the looser ones as covered
-            outgoing.push({
-              kind: 'warning', interval: due[0], nation: enrichBeigeData(n, now), exitAt,
-              commit: () => due.forEach(i => markSent(guildId, id, i)),
-            });
+          // ── ALLIANCE channel (unchanged behaviour) ──
+          if (entry.allianceTracked) {
+            const sent = getSent(guildId, id);
+            const due  = intervals.filter(i => minsLeft <= i + TOLERANCE_MIN).sort((a, b) => a - b);
+            if (due.length && due.some(i => !sent.has(i))) {
+              // send only the tightest due warning; mark the looser ones as covered
+              channelOut.push({
+                kind: 'warning', interval: due[0], nation: enrichBeigeData(n, now), exitAt,
+                commit: () => due.forEach(i => markSent(guildId, id, i)),
+              });
+            }
+          }
+          // ── DMs: same rule, tracked separately for every recipient ──
+          const due = intervals.filter(i => minsLeft <= i + TOLERANCE_MIN).sort((a, b) => a - b);
+          if (due.length) {
+            for (const [userId, reasons] of recipientsFor(entry, id)) {
+              const sentU = sources.getDmSent(guildId, id, userId);
+              if (!due.some(i => !sentU.has(i))) continue;
+              dmOut.push({
+                userId, reasons, kind: 'warning', interval: due[0], nation: enrichBeigeData(n, now), exitAt,
+                commit: () => sources.markDmSent(guildId, id, userId, due),
+              });
+            }
           }
         } else if (minsLeft < -15) {
           logger.warn(`Beige: ${n.nation_name} is still beige ${Math.round(-minsLeft)} min after its calculated exit — turn timing may be off (set PW_TURN_OFFSET_MINUTES)`);
@@ -153,33 +198,66 @@ async function processGuildBeige(client, guildId) {
       } else if (row && num(row.last_turns) > 0) {
         // No longer in beige
         if (vac > 0) {
-          deleteState(guildId, id); clearSent(guildId, id);       // went on vacation — not an exit
+          deleteState(guildId, id); clearAll(guildId, id);       // went on vacation — not an exit
         } else if (now - num(row.exit_at) <= EXIT_MAX_AGE) {
-          const endedAt = Math.min(num(row.exit_at), now);
-          outgoing.push({
-            kind: 'exit', interval: 0, nation: { ...n, allianceName: n.alliance?.name || 'None' }, exitAt: endedAt,
-            commit: () => { deleteState(guildId, id); clearSent(guildId, id); },
-          });
+          const endedAt    = Math.min(num(row.exit_at), now);
+          const nationObj  = { ...n, allianceName: n.alliance?.name || 'None' };
+          const part = { id, channelNeeded: entry.allianceTracked, channelItem: null, dmItems: [] };
+
+          if (entry.allianceTracked && !getSent(guildId, id).has(0)) {
+            part.channelItem = {
+              kind: 'exit', interval: 0, nation: nationObj, exitAt: endedAt,
+              commit: () => markSent(guildId, id, 0),
+            };
+            channelOut.push(part.channelItem);
+          } else if (entry.allianceTracked) {
+            part.channelNeeded = false;                           // already announced earlier
+          }
+
+          for (const [userId, reasons] of recipientsFor(entry, id)) {
+            if (sources.getDmSent(guildId, id, userId).has(0)) continue;
+            const item = {
+              userId, reasons, kind: 'exit', interval: 0, nation: nationObj, exitAt: endedAt,
+              commit: () => sources.markDmSent(guildId, id, userId, [0]),
+            };
+            part.dmItems.push(item);
+            dmOut.push(item);
+          }
+          exits.push(part);
         } else {
-          deleteState(guildId, id); clearSent(guildId, id);       // too old to announce
+          deleteState(guildId, id); clearAll(guildId, id);       // too old to announce
         }
       }
     }
 
-    // Forget nations that vanished from the watch results for over an hour
+    // Forget nations that vanished from tracking for over an hour
     for (const [id, row] of rows) {
       if (!seen.has(id) && now - num(row.last_seen) > STALE_MS) {
-        deleteState(guildId, id); clearSent(guildId, id);
+        deleteState(guildId, id); clearAll(guildId, id);
       }
     }
 
-    logger.debug(`Beige guild ${guildId}: ${nations.length} watched, ${inBeige} in beige` +
+    logger.debug(`Beige guild ${guildId}: ${tracked.length} tracked, ${inBeige} in beige` +
       (nextExit < Infinity ? `, next exit in ${Math.round((nextExit - now) / 60000)} min` : '') +
-      `, ${outgoing.length} alert(s) to send`);
+      `, ${channelOut.length} channel alert(s), ${dmOut.length} DM(s) to send`);
 
-    if (outgoing.length) {
-      const delivered = await sendBeigeAlerts(client, guildId, outgoing);
-      for (const it of delivered) it.commit();
+    // ── Deliver ──
+    let channelDelivered = new Set();
+    if (channelOut.length) {
+      channelDelivered = new Set(await sendBeigeAlerts(client, guildId, channelOut));
+      for (const it of channelDelivered) it.commit();
+    }
+    let dmDelivered = new Set();
+    if (dmOut.length) {
+      dmDelivered = new Set(await sendBeigeDms(client, guildId, dmOut));
+      for (const it of dmDelivered) it.commit();
+    }
+
+    // ── Finish exits once every audience has been told ──
+    for (const part of exits) {
+      const channelDone = !part.channelNeeded || (part.channelItem && channelDelivered.has(part.channelItem));
+      const dmsDone = part.dmItems.every(d => dmDelivered.has(d));
+      if (channelDone && dmsDone) { deleteState(guildId, part.id); clearAll(guildId, part.id); }
     }
 
     lastPoll.set(guildId, now);
@@ -199,7 +277,7 @@ async function processGuildBeige(client, guildId) {
       }
     }
   } catch (error) {
-    logger.error(`Beige error for guild ${guildId}: ${error.message}`);
+    logger.error(`Beige error for guild ${guildId}: ${error.stack || error.message}`);
   } finally {
     running.delete(guildId);
   }

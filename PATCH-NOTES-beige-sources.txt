@@ -1,0 +1,51 @@
+BEIGE ALERTS — TWO TRACKING SOURCES, ONE ENGINE  (+ /counter find fix)
+======================================================================
+
+ARCHITECTURE
+  One engine (src/jobs/beigeJob.js) fetches every tracked nation ONCE and
+  fans out to two independent sources:
+
+    ALLIANCE list  (beige_targets, managed by leadership via /watch)
+        -> channel post + military ping (unchanged)
+        -> DMs to members ASSIGNED to the nation (mode ASSIGNED or ALL)
+        -> DMs to members in ALL mode
+    PERSONAL lists (beige_subscriptions, managed by each member: /mybeige)
+        -> DM to the owner only. Ignores the alliance DM mode.
+
+  A person gets at most ONE DM per nation per event, even when several
+  sources match; the DM lists every reason ("Why you got this").
+
+NEW / CHANGED COMMANDS
+  /mybeige nation add|remove, /mybeige alliance add|remove, /mybeige list
+        everyone, always private. Limits: 25 nations + 5 alliances per member.
+  /alerts beige mode  ASSIGNED (default) | ALL (Military+ to set) | OFF
+        replaces /alerts beige on|off. Personal lists are unaffected.
+  /watch   now the leadership interface for alliance-wide beige tracking
+        (enemy/neutral alliances + watched nations). Friendly = not tracked.
+  /beigestatus, /help, /backup updated. Backups include alliance beige
+        targets but NEVER personal lists or DM preferences.
+  /counter find  now lists EVERY eligible member (see below).
+
+MIGRATION (automatic, once, on first start — marker in beige_migrations)
+  - enemy/neutral alliances + watched nations  -> beige_targets
+  - old "/alerts beige on"  -> mode ALL   (nobody loses notifications)
+  - old "/alerts beige off" -> mode OFF
+  - everyone else defaults to ASSIGNED
+  No existing table is altered. /coalition can no longer affect beige
+  tracking: beige no longer reads alliance_watchlist.
+
+NEW TABLES
+  beige_targets, beige_subscriptions, beige_dm_mode, beige_dm_sent,
+  beige_migrations
+
+NEW FILES
+  src/systems/beige/beigeSources.js   data access + pure recipient routing
+  src/commands/intelligence/mybeige.js
+  src/utils/embedPaging.js            Discord embed-limit helpers
+  tests/                              run with:  npm test   (Node 22+, no deps)
+
+/counter find
+  Previously capped at 5 members. Now every eligible member is listed, split
+  across embeds (<=2800 chars each) and, when needed, follow-up messages, so
+  Discord's limits (4096/description, 6000 chars + 10 embeds per message)
+  are never exceeded.

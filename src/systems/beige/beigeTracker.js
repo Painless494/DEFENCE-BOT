@@ -21,6 +21,7 @@ const { query, run, queryOne } = require('../../utils/database');
 const { beigeExitTime } = require('../../utils/pwTurns');
 const { inWarRange } = require('../../utils/warRange');
 const logger = require('../../utils/logger');
+const sources = require('./beigeSources');
 
 const WATCHED_ALLIANCE_TYPES = ['enemy', 'neutral'];
 
@@ -42,7 +43,8 @@ async function safeQuery(q, vars) {
 // All members of the watched alliances (paged), with a plain-query fallback
 async function fetchAllianceNations(allianceIds) {
   const out = [];
-  for (let page = 1; page <= 6; page++) {
+  const MAX_PAGES = 12;
+  for (let page = 1; page <= MAX_PAGES; page++) {
     const d = await safeQuery(
       `query BeigeAlliances($ids:[Int], $page:Int) {
          nations(alliance_id:$ids, first:500, page:$page) {
@@ -65,44 +67,87 @@ async function fetchAllianceNations(allianceIds) {
     }
     out.push(...(d.nations.data || []));
     if (!d.nations.paginatorInfo?.hasMorePages) break;
+    if (page === MAX_PAGES) logger.warn(`Beige: tracked alliances have more than ${MAX_PAGES * 500} nations — some were not fetched this cycle`);
   }
   return out;
 }
 
-// Every nation the guild is watching, in ANY state (beige or not).
-// Throws if the API gives nothing back, so callers never mistake an
-// API outage for "everybody left beige".
-async function fetchWatchedNations(guildId) {
-  const allianceIds = query(
-    `SELECT alliance_id FROM alliance_watchlist
-     WHERE guild_id = ? AND watchlist_type IN (${WATCHED_ALLIANCE_TYPES.map(() => '?').join(',')})`,
-    [guildId, ...WATCHED_ALLIANCE_TYPES]
-  ).rows.map(r => parseInt(r.alliance_id)).filter(Boolean);
-
-  const nationIds = query('SELECT nation_id FROM nation_watchlist WHERE guild_id = ?', [guildId])
-    .rows.map(r => parseInt(r.nation_id)).filter(Boolean);
-
+// Fetches every nation in the given alliances (paged) plus the individually
+// listed nations. Throws if the API gives nothing back, so callers never
+// mistake an API outage for "everybody left beige". Returns Map(id -> nation).
+// NOTE: alliance results can include applicants — callers decide who counts
+// (see isMember) because "individually tracked" nations are always kept.
+async function fetchNationsByIds(allianceIds, nationIds) {
+  const aIds = [...allianceIds].map(v => parseInt(v)).filter(Boolean);
+  const nIds = [...nationIds].map(v => parseInt(v)).filter(Boolean);
   const byId = new Map();
 
-  if (allianceIds.length > 0) {
-    const nations = await fetchAllianceNations(allianceIds);
-    for (const n of nations) {
-      // Applicants aren't real members — skip them
-      if (!MEMBER_POSITIONS.includes((n.alliance_position || '').toUpperCase())) continue;
-      byId.set(String(n.id), n);
-    }
+  if (aIds.length > 0) {
+    for (const n of await fetchAllianceNations(aIds)) byId.set(String(n.id), n);
   }
-
-  for (let i = 0; i < nationIds.length; i += 100) {
-    const chunk = nationIds.slice(i, i + 100);
+  for (let i = 0; i < nIds.length; i += 100) {
+    const chunk = nIds.slice(i, i + 100);
     const d = await safeQuery(
       `query BeigeNations($ids:[Int]) { nations(id:$ids, first:100) { data { ${NATION_FIELDS} } } }`,
       { ids: chunk });
     if (!d?.nations) throw new Error('P&W API returned no nation data');
-    for (const n of d.nations.data || []) byId.set(String(n.id), n); // individually watched: always kept
+    for (const n of d.nations.data || []) byId.set(String(n.id), n);
   }
+  return byId;
+}
 
-  return [...byId.values()];
+const isMember = n => MEMBER_POSITIONS.includes((n.alliance_position || '').toUpperCase());
+
+// Does the nation fall under a set of tracked alliances / nations?
+// (alliance route = actual members only; a nation listed by ID is always kept)
+function matchesSet(n, allianceIds, nationIds) {
+  return nationIds.has(String(n.id)) || (allianceIds.has(String(n.alliance_id)) && isMember(n));
+}
+
+// ALLIANCE-WIDE tracking only (beige_targets). Same output as before, so
+// /beige, /hq, the daily report and /gov-dashboard are unaffected by
+// anyone's personal subscriptions.
+async function fetchWatchedNations(guildId) {
+  const { allianceIds, nationIds } = sources.getAllianceTargetSets(guildId);
+  if (allianceIds.size === 0 && nationIds.size === 0) return [];
+  const byId = await fetchNationsByIds(allianceIds, nationIds);
+  return [...byId.values()].filter(n => matchesSet(n, allianceIds, nationIds));
+}
+
+// The shared engine's view: ONE fetch covering both sources.
+// Each entry says who is tracking the nation:
+//   allianceTracked : on the leadership list (directly or via an alliance)
+//   personal        : Map(userId -> [subscription rows that matched])
+// A nation tracked by many people (or both sources) is fetched once.
+async function fetchTrackedNations(guildId) {
+  const alliance = sources.getAllianceTargetSets(guildId);
+  const subs = sources.getGuildSubscriptions(guildId);
+
+  const pAlliances = new Set(subs.filter(s => s.target_type === 'alliance').map(s => String(s.target_id)));
+  const pNations   = new Set(subs.filter(s => s.target_type === 'nation').map(s => String(s.target_id)));
+
+  const allAlliances = new Set([...alliance.allianceIds, ...pAlliances]);
+  const allNations   = new Set([...alliance.nationIds, ...pNations]);
+  if (allAlliances.size === 0 && allNations.size === 0) return [];
+
+  const byId = await fetchNationsByIds(allAlliances, allNations);
+  const entries = [];
+
+  for (const n of byId.values()) {
+    const allianceTracked = matchesSet(n, alliance.allianceIds, alliance.nationIds);
+    const personal = new Map();
+    for (const s of subs) {
+      const hit = s.target_type === 'nation'
+        ? String(s.target_id) === String(n.id)
+        : String(s.target_id) === String(n.alliance_id) && isMember(n);
+      if (!hit) continue;
+      const key = String(s.discord_user_id);
+      if (!personal.has(key)) personal.set(key, []);
+      personal.get(key).push(s);
+    }
+    if (allianceTracked || personal.size > 0) entries.push({ nation: n, allianceTracked, personal });
+  }
+  return entries;
 }
 
 // Adds exit timing. Same field names as before so other commands keep working.
@@ -185,7 +230,7 @@ function formatTimeRemaining(minutes) {
 }
 
 module.exports = {
-  fetchWatchedNations, getBeigeTargets, getEligibleAttackers, enrichBeigeData,
+  fetchWatchedNations, fetchTrackedNations, fetchNationsByIds, isMember, getBeigeTargets, getEligibleAttackers, enrichBeigeData,
   getAlertsDue, wasAlertSent, markAlertSent, cleanOldAlerts, formatTimeRemaining,
   WATCHED_ALLIANCE_TYPES,
 };

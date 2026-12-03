@@ -37,6 +37,10 @@ function buildBackup(guildId) {
     // or in a separate coalition table — we try both
     coalition:           safeQuery('SELECT * FROM coalition WHERE guild_id = ?', [guildId]),
     coalitionFromWatch:  safeQuery(`SELECT * FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type IN ('friendly','coalition')`, [guildId]),
+    // Alliance-wide beige tracking only. Members' personal /mybeige lists and
+    // DM preferences are private to them and are deliberately NOT exported
+    // (backups are posted to a channel).
+    beigeTargets:        safeQuery('SELECT * FROM beige_targets WHERE guild_id = ?', [guildId]),
     nationLinks:         safeQuery('SELECT * FROM nation_links WHERE guild_id = ?', [guildId]),
     alertSettings:       safeQuery('SELECT * FROM alert_settings WHERE guild_id = ?', [guildId]),
     readinessWeights:    safeQuery(`SELECT * FROM alert_settings WHERE guild_id = ? AND alert_type = 'readiness_weights'`, [guildId]),
@@ -53,6 +57,7 @@ function buildSummaryText(backup) {
   if (backup.treaties?.length)               lines.push(`🤝 **${backup.treaties.length}** treaty/treaties`);
   if (backup.allianceWatchlist?.length)      lines.push(`👁️ **${backup.allianceWatchlist.length}** watched alliance(s)`);
   if (backup.nationWatchlist?.length)        lines.push(`👁️ **${backup.nationWatchlist.length}** watched nation(s)`);
+  if (backup.beigeTargets?.length)           lines.push(`🟡 **${backup.beigeTargets.length}** alliance beige-tracking target(s)`);
   if (backup.nationLinks?.length)            lines.push(`🔗 **${backup.nationLinks.length}** nation link(s)`);
   if (backup.complianceStandards?.length)    lines.push(`📊 Compliance standards`);
   if (backup.readinessWeights?.length)       lines.push(`⚖️ Readiness weights`);
@@ -119,6 +124,26 @@ function restoreBackup(guildId, backup) {
         [guildId, n.nation_id, n.nation_name]);
     }
     results.push(`${backup.nationWatchlist.length} watched nation(s)`);
+  }
+
+  // Alliance-wide beige tracking. Backups made before beige_targets existed
+  // had it implicitly in the watchlists (enemy/neutral alliances + watched
+  // nations), so rebuild it from those for old files only.
+  {
+    let beigeRows = backup.beigeTargets;
+    if (!Array.isArray(beigeRows)) {
+      beigeRows = [
+        ...(backup.allianceWatchlist || []).filter(a => ['enemy', 'neutral'].includes(a.watchlist_type))
+          .map(a => ({ target_type: 'alliance', target_id: a.alliance_id, target_name: a.alliance_name })),
+        ...(backup.nationWatchlist || [])
+          .map(n => ({ target_type: 'nation', target_id: n.nation_id, target_name: n.nation_name })),
+      ];
+    }
+    for (const b of beigeRows) {
+      run(`INSERT OR IGNORE INTO beige_targets (guild_id, target_type, target_id, target_name, added_by) VALUES (?, ?, ?, ?, ?)`,
+        [guildId, b.target_type, b.target_id, b.target_name, b.added_by || 'restored']);
+    }
+    if (beigeRows.length > 0) results.push(`${beigeRows.length} alliance beige-tracking target(s)`);
   }
 
   if (backup.nationLinks?.length > 0) {

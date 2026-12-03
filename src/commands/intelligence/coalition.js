@@ -2,6 +2,11 @@
 // src/commands/intelligence/coalition.js
 // /coalition — Track coalition partners and compare combined
 // military strength against enemy coalitions
+//
+// NOTE: coalition sides are stored in alliance_watchlist. Beige alert
+// tracking does NOT read that table any more (it has its own beige_targets
+// list, managed through /watch), so nothing done here can change which
+// nations are beige-tracked.
 // ============================================================
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');

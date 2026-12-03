@@ -8,7 +8,7 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query } = require('../../utils/database');
 const { fetchWatchedNations, enrichBeigeData } = require('../../systems/beige/beigeTracker');
-const { getAlertChannel, getAlertIntervals, getDmSubscribers } = require('../../systems/beige/beigeAlerts');
+const { getAlertChannel, getAlertIntervals, getDmModeCounts } = require('../../systems/beige/beigeAlerts');
 const { getLastPoll } = require('../../jobs/beigeJob');
 const { nextTurnChange } = require('../../utils/pwTurns');
 
@@ -43,13 +43,15 @@ module.exports = {
       }
     }
 
-    // ── Watchlists ───────────────────────────────────────────
-    const aCount = query(
-      `SELECT COUNT(*) AS c FROM alliance_watchlist WHERE guild_id = ? AND watchlist_type IN ('enemy','neutral')`,
-      [guildId]).rows[0]?.c || 0;
-    const nCount = query('SELECT COUNT(*) AS c FROM nation_watchlist WHERE guild_id = ?', [guildId]).rows[0]?.c || 0;
-    if (aCount + nCount === 0) {
-      problems.push('Nothing is being watched — use `/watch alliance add` (enemy or neutral) or `/watch nation add`.');
+    // ── Alliance-wide tracking (leadership list) ─────────────
+    const aCount = query('SELECT COUNT(*) AS c FROM beige_targets WHERE guild_id = ? AND target_type = ?', [guildId, 'alliance']).rows[0]?.c || 0;
+    const nCount = query('SELECT COUNT(*) AS c FROM beige_targets WHERE guild_id = ? AND target_type = ?', [guildId, 'nation']).rows[0]?.c || 0;
+    // Personal lists are private: only a total is shown, never who tracks what.
+    const personalTotal = query('SELECT COUNT(*) AS c FROM beige_subscriptions WHERE guild_id = ?', [guildId]).rows[0]?.c || 0;
+    if (aCount + nCount === 0 && personalTotal === 0) {
+      problems.push('Nothing is being tracked — leadership can use `/watch alliance add` (enemy or neutral) or `/watch nation add`; members can use `/mybeige`.');
+    } else if (aCount + nCount === 0) {
+      problems.push('No alliance-wide targets are set (members\' personal lists still work). Leadership can add them with `/watch`.');
     }
 
     // ── Live data ────────────────────────────────────────────
@@ -75,7 +77,7 @@ module.exports = {
     const intervals = getAlertIntervals(guildId);
     const last = getLastPoll(guildId);
     const nextTick = Math.floor(nextTurnChange() / 1000);
-    const dms = getDmSubscribers(guildId).length;
+    const modes = getDmModeCounts(guildId);
     if (!last) problems.push('The beige check has not run since the bot started (it runs every 5 minutes). Wait a few minutes and run this again.');
 
     const embed = new EmbedBuilder()
@@ -84,9 +86,10 @@ module.exports = {
       .addFields(
         { name: '📺 Alert channel', value: channelText, inline: false },
         { name: '⏱️ Warning times', value: intervals.map(i => `${i} min`).join(' · ') + '\n+ an alert the moment beige **ends**', inline: false },
-        { name: '👁️ Watching', value: `${aCount} alliance(s) (enemy/neutral) · ${nCount} nation(s)\n${live}`, inline: false },
+        { name: '👁️ Alliance-wide tracking', value: `${aCount} alliance(s) · ${nCount} nation(s)\n${live}`, inline: false },
+        { name: '⭐ Personal lists', value: `${personalTotal} subscription(s) across all members (private)`, inline: false },
         { name: '🔔 Next beige exits', value: exitsText.slice(0, 1020), inline: false },
-        { name: '📬 Personal DM alerts', value: `${dms} member(s) opted in (\`/alerts beige on\`)`, inline: true },
+        { name: '📬 Alliance DM modes', value: `ALL: ${modes.all} · OFF: ${modes.off} · others default to ASSIGNED`, inline: true },
         { name: '🕒 Last check', value: last ? `<t:${Math.floor(last / 1000)}:R>` : 'not yet', inline: true },
         { name: '🔄 Next turn change', value: `<t:${nextTick}:t> (<t:${nextTick}:R>)`, inline: true },
       )
