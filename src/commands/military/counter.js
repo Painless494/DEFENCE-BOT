@@ -9,6 +9,7 @@ const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { resolveNation, getAllianceMembers, getNationWars } = require('../../utils/pwApi');
 const { paginateLines, packEmbedMessages } = require('../../utils/embedPaging');
 const { attackerRange } = require('../../utils/warRange');
+const { rankCounters, rankedEntries, militaryLine } = require('../../utils/counterRanking');
 const logger = require('../../utils/logger');
 
 module.exports = {
@@ -86,10 +87,11 @@ module.exports = {
           if (m.vacation_mode_turns > 0) return false;
           if (m.offensive_wars_count >= 5) return false;
           return true;
-        }).map(m => ({ ...m, openSlots: 5 - m.offensive_wars_count }))
-          // Strongest eligible counter first (higher score = more effective
-          // within the same valid war-range window), open slots as tiebreaker.
-          .sort((a, b) => b.score - a.score || b.openSlots - a.openSlots);
+        }).map(m => ({ ...m, openSlots: 5 - m.offensive_wars_count }));
+
+        // Ranked by MILITARY vs this enemy (planes > tanks > soldiers > ships,
+        // plus recruit capacity) — NOT by score. See utils/counterRanking.js.
+        const ranked = rankCounters(attacker, eligible);
 
         const embed = new EmbedBuilder()
           .setTitle(`🛡️ Counter Options — ${attacker.nation_name}`)
@@ -116,12 +118,16 @@ module.exports = {
         // embeds (and, if needed, follow-up messages) as it takes so Discord's
         // limits are never hit: 4096 chars per description, and 6000 chars /
         // 10 embeds in total per message (see utils/embedPaging.js).
-        embed.addFields({ name: '✅ Eligible Counters', value: `**${eligible.length}** member(s) in range with open slots — strongest first`, inline: false });
+        embed.addFields({ name: '✅ Eligible Counters', value: `**${eligible.length}** member(s) in range with open slots — **best military match first**\n_Ranked by planes → tanks → soldiers → ships vs this enemy, plus recruit capacity. Score is not used. ▲ = at least the enemy's amount, ▼ = below._`, inline: false });
 
-        const entries = eligible.map(m => {
+        const entries = rankedEntries(ranked, r => {
+          const m = r.member;
           const name = String(m.nation_name || m.id).slice(0, 40);
-          return `• **[${name}](https://politicsandwar.com/nation/id=${m.id})**${discordMap.get(m.id) ? ` <@${discordMap.get(m.id)}>` : ''}\n` +
-                 `└ ⭐ ${Math.round(m.score).toLocaleString()} | 👮 ${(m.soldiers||0).toLocaleString()} | 🚗 ${(m.tanks||0).toLocaleString()} | ✈️ ${m.aircraft||0} | 🚢 ${m.ships||0} | 🎯 ${m.openSlots} slot(s)`;
+          const grow = r.tier === 3
+            ? `\n└ 🌱 can still add ✈️ +${r.headroom.aircraft.toLocaleString()} 🚗 +${r.headroom.tanks.toLocaleString()}`
+            : '';
+          return `• **[${name}](https://politicsandwar.com/nation/id=${m.id})**${discordMap.get(m.id) ? ` <@${discordMap.get(m.id)}>` : ''} — Match **${r.rating}%**\n` +
+                 `└ ${militaryLine(r)} | 🎯 ${m.openSlots} slot(s) | ⭐ ${Math.round(m.score).toLocaleString()}${grow}`;
         });
         const pages = paginateLines(entries);
         const listEmbeds = pages.map((text, i) => {
