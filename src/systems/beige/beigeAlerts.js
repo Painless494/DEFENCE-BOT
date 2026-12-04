@@ -20,6 +20,7 @@
 const { EmbedBuilder } = require('discord.js');
 const { queryOne } = require('../../utils/database');
 const sources = require('./beigeSources');
+const { isPingEnabled } = require('../../utils/pingSettings');
 const { getEligibleAttackers, formatTimeRemaining } = require('./beigeTracker');
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const logger = require('../../utils/logger');
@@ -164,7 +165,8 @@ async function sendBeigeAlerts(client, guildId, items) {
 
   const role = queryOne(
     `SELECT discord_role_id FROM guild_roles WHERE guild_id = ? AND role_type = 'military'`, [guildId]);
-  const ping = role ? `<@&${role.discord_role_id}> ` : '';
+  // Leadership can switch the role ping off (/alerts pings); the alert is still posted
+  const ping = role && isPingEnabled(guildId, 'beige') ? `<@&${role.discord_role_id}> ` : '';
   const discordMap = buildNationToDiscordMap(guildId);
 
   // group: all exits together; warnings per interval

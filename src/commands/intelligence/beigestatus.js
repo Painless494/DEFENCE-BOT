@@ -9,6 +9,7 @@ const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query } = require('../../utils/database');
 const { fetchWatchedNations, enrichBeigeData } = require('../../systems/beige/beigeTracker');
 const { getAlertChannel, getAlertIntervals, getDmModeCounts } = require('../../systems/beige/beigeAlerts');
+const { isPingEnabled } = require('../../utils/pingSettings');
 const { getLastPoll } = require('../../jobs/beigeJob');
 const { nextTurnChange } = require('../../utils/pwTurns');
 
@@ -89,6 +90,7 @@ module.exports = {
         { name: '👁️ Alliance-wide tracking', value: `${aCount} alliance(s) · ${nCount} nation(s)\n${live}`, inline: false },
         { name: '⭐ Personal lists', value: `${personalTotal} subscription(s) across all members (private)`, inline: false },
         { name: '🔔 Next beige exits', value: exitsText.slice(0, 1020), inline: false },
+        { name: '🔔 Role pings', value: isPingEnabled(guildId, 'beige') ? 'ON (change: `/alerts pings`)' : 'OFF — alerts post without pinging', inline: true },
         { name: '📬 Alliance DM modes', value: `ALL: ${modes.all} · OFF: ${modes.off} · others default to ASSIGNED`, inline: true },
         { name: '🕒 Last check', value: last ? `<t:${Math.floor(last / 1000)}:R>` : 'not yet', inline: true },
         { name: '🔄 Next turn change', value: `<t:${nextTick}:t> (<t:${nextTick}:R>)`, inline: true },

@@ -1,13 +1,16 @@
 // ============================================================
 // src/commands/utility/link.js
-// Fixes: stale links to departed Discord users, admin unlink,
-//        admin_set conflict crash, cleanup of stale links
+// Links are now AUTOMATIC (systems/links/autoLink.js): the bot reads the
+// Discord shown on each nation page and links it to the matching server
+// member, and keeps it up to date. /link set remains a manual fallback.
+// Also: stale-link cleanup, admin unlink, admin_set.
 // ============================================================
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { run, queryOne, query } = require('../../utils/database');
 const { resolveNation } = require('../../utils/pwApi');
 const { checkPermission } = require('../../utils/permissions');
+const { syncGuildLinks } = require('../../systems/links/autoLink');
 
 // True if the user is still in the server. Only a definite
 // "Unknown Member" (10007) counts as gone, so a network hiccup
@@ -48,7 +51,7 @@ module.exports = {
 
     .addSubcommand(sub =>
       sub.setName('set')
-        .setDescription('Register your P&W nation')
+        .setDescription('Manual fallback — links are automatic from your nation page (put your Discord username there)')
         .addStringOption(opt =>
           opt.setName('nation').setDescription('Your nation name, ID, or P&W link').setRequired(true)
         )
@@ -86,6 +89,10 @@ module.exports = {
         )
     )
     .addSubcommand(sub =>
+      sub.setName('sync')
+        .setDescription('(Military+) Re-read nation pages and link members automatically now')
+    )
+    .addSubcommand(sub =>
       sub.setName('cleanup')
         .setDescription('Remove links for Discord users who left the server (Military+ only)')
         .addBooleanOption(opt =>
@@ -98,6 +105,34 @@ module.exports = {
   async execute(interaction) {
     const sub     = interaction.options.getSubcommand();
     const guildId = interaction.guildId;
+
+    // ── SYNC (automatic linking, on demand) ──────────────────
+    if (sub === 'sync') {
+      if (!checkPermission(interaction, 'military')) {
+        return interaction.reply({ content: '❌ This command requires the Military role or higher.', flags: 64 });
+      }
+      await interaction.deferReply({ flags: 64 });
+      const r = await syncGuildLinks(interaction.client, guildId);
+      if (!r.ok) return interaction.editReply(`❌ Could not auto-link: ${r.reason}. Members can still use \`/link set\`.`);
+
+      const list = (arr, fmt, n = 12) => arr.slice(0, n).map(fmt).join('\n') + (arr.length > n ? `\n_...and ${arr.length - n} more_` : '');
+      const embed = new EmbedBuilder()
+        .setTitle('🔗 Automatic Nation Linking')
+        .setColor(r.unmatched.length || r.noDiscord.length ? 0xf1c40f : 0x2ecc71)
+        .setDescription(
+          `Read **${r.total}** alliance nations: **${r.linked}** newly linked · **${r.updated}** re-linked (account changed) · **${r.unchanged}** already correct.\n` +
+          'Links come from the Discord shown on each nation page, so players never need to link by hand.')
+        .setTimestamp();
+      if (r.unmatched.length) embed.addFields({
+        name: `⚠️ Discord on page, but not in this server (${r.unmatched.length})`,
+        value: list(r.unmatched, n => `• [${n.nation_name}](https://politicsandwar.com/nation/id=${n.id}) — \`${String(n.discord || n.discord_id).slice(0, 40)}\``).slice(0, 1020),
+      });
+      if (r.noDiscord.length) embed.addFields({
+        name: `❔ No Discord on their nation page (${r.noDiscord.length})`,
+        value: (list(r.noDiscord, n => `• [${n.nation_name}](https://politicsandwar.com/nation/id=${n.id})`) + '\n_They need to add their Discord username to their nation page (or use `/link set`)._').slice(0, 1020),
+      });
+      return interaction.editReply({ embeds: [embed] });
+    }
 
     // ── SET ──────────────────────────────────────────────────
     if (sub === 'set') {

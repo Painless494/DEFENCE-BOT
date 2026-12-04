@@ -11,6 +11,7 @@ const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { isLegitimateCounter } = require('../../utils/counterDetector');
 const { getGif, normalizeAttackType } = require('../../utils/attackGifs');
 const logger = require('../../utils/logger');
+const { resolveWarRoomCategory, allCategoryIds } = require('./warRoomCategories');
 const { isExcluded } = require('../../utils/warRoomExclusions');
 
 // Enemy nations inactive this many days are treated as raids/abandoned
@@ -588,13 +589,9 @@ async function getWatchedNationWars(nationId) {
 }
 
 async function createWatchWarRoom(client, guild, guildId, targetNation) {
-  const catRow = queryOne(`SELECT setting_value FROM alert_settings WHERE guild_id=? AND alert_type='warroom' AND setting_key='category_id'`, [guildId]);
-  if (!catRow) return { error: 'No war room category configured. Run `/warroom setup` first.' };
-  const category = guild.channels.cache.get(catRow.setting_value);
-  if (!category) return { error: 'Configured war room category no longer exists.' };
-
-  const childCount = guild.channels.cache.filter(c => c.parentId === category.id).size;
-  if (childCount >= 50) return { error: `War room category "${category.name}" is full (50 channels).` };
+  const resolved = await resolveWarRoomCategory(guild, guildId);
+  if (resolved.error) return { error: resolved.error };
+  const category = resolved.category;
 
   const existing = queryOne('SELECT * FROM war_rooms WHERE guild_id=? AND enemy_nation_id=? AND status=?', [guildId, targetNation.id, 'active']);
   if (existing) {
@@ -908,16 +905,12 @@ async function getOrCreateWarRoom(client, guild, guildId, enemyNation, ourDiscor
 }
 
 async function createWarRoom(client, guild, guildId, enemyNation, ourDiscordId, ourMemberName, war, isCounter, counterDetail) {
-  const catRow = queryOne(`SELECT setting_value FROM alert_settings WHERE guild_id=? AND alert_type='warroom' AND setting_key='category_id'`, [guildId]);
-  if (!catRow) return null;
-  const category = guild.channels.cache.get(catRow.setting_value);
-  if (!category) return null;
-
-  const childCount = guild.channels.cache.filter(c => c.parentId === category.id).size;
-  if (childCount >= 50) {
-    logger.warn(`War room category "${category.name}" is full (50 channels) — skipping room for ${enemyNation.nation_name}. Archive/close old war rooms or use a second category.`);
+  const resolved = await resolveWarRoomCategory(guild, guildId);
+  if (resolved.error) {
+    if (!/No war room category configured/.test(resolved.error)) logger.warn(`War room for ${enemyNation.nation_name} not created: ${resolved.error}`);
     return null;
   }
+  const category = resolved.category;
 
   if (isInactiveNation(enemyNation.last_active)) {
     logger.info(`Skipping war room for ${enemyNation.nation_name} — inactive ${Math.floor(daysSinceActive(enemyNation.last_active))}+ days (likely a raid).`);
@@ -940,7 +933,8 @@ async function createWarRoom(client, guild, guildId, enemyNation, ourDiscordId, 
   // channel right next to the real one.
   const trackedChannelIds = new Set(query('SELECT channel_id FROM war_rooms WHERE guild_id=?', [guildId]).rows.map(r => r.channel_id));
   const expectedName = `⚔️-${safeName}`;
-  let channel = guild.channels.cache.find(c => c.parentId === category.id && c.name === expectedName && !trackedChannelIds.has(c.id));
+  const warCategoryIds = allCategoryIds(guildId);
+  let channel = guild.channels.cache.find(c => warCategoryIds.includes(c.parentId) && c.name === expectedName && !trackedChannelIds.has(c.id));
   let adopted = false;
 
   if (channel) {
@@ -988,13 +982,9 @@ async function createWarRoom(client, guild, guildId, enemyNation, ourDiscordId, 
 // rather than creating a duplicate. Planned rooms are marked room_type
 // 'planned' so the inactivity auto-closer leaves them alone while waiting.
 async function createPlannedWarRoom(client, guild, guildId, targetNation, plannedAttackers) {
-  const catRow = queryOne(`SELECT setting_value FROM alert_settings WHERE guild_id=? AND alert_type='warroom' AND setting_key='category_id'`, [guildId]);
-  if (!catRow) return { error: 'No war room category configured. Run `/warroom setup` first.' };
-  const category = guild.channels.cache.get(catRow.setting_value);
-  if (!category) return { error: 'Configured war room category no longer exists.' };
-
-  const childCount = guild.channels.cache.filter(c => c.parentId === category.id).size;
-  if (childCount >= 50) return { error: `War room category "${category.name}" is full (50 channels).` };
+  const resolved = await resolveWarRoomCategory(guild, guildId);
+  if (resolved.error) return { error: resolved.error };
+  const category = resolved.category;
 
   // If a room already exists for this enemy (auto-created or previously
   // planned), add the new planned attackers into it instead of making a

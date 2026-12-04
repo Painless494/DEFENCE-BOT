@@ -6,7 +6,7 @@
 const { Events, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const logger = require('../utils/logger');
 const { attackerRange, spyAttackerRange } = require('../utils/warRange');
-const { rankCounters, rankedEntries, militaryLine } = require('../utils/counterRanking');
+const { rankCounters, rankedEntries, statsLine } = require('../utils/counterRanking');
 const { paginateLines } = require('../utils/embedPaging');
 const { checkPermission } = require('../utils/permissions');
 const { run, queryOne } = require('../utils/database');
@@ -116,7 +116,7 @@ async function handleWarCounter(interaction, warId, client) {
     const entries = rankedEntries(ranked, r => {
       const m = r.member;
       const dId = discordMap.get(m.id) || discordMap.get(String(m.id));
-      return `${dId ? `<@${dId}>` : `**${m.nation_name}**`} — [${String(m.nation_name).slice(0, 40)}](https://politicsandwar.com/nation/id=${m.id}) · Match **${r.rating}%**\n└ ${militaryLine(r)} | Slots: **${m.openSlots}**`;
+      return `${dId ? `<@${dId}>` : `**${m.nation_name}**`} — [${String(m.nation_name).slice(0, 40)}](https://politicsandwar.com/nation/id=${m.id}) · Match **${r.rating}%**\n└ ${statsLine(r)} | Slots: **${m.openSlots}**`;
     });
     const page = paginateLines(entries, 3500)[0];   // stays far below the 4096-char embed limit
     const shown = page.split('\n').filter(l => l.startsWith('└')).length;

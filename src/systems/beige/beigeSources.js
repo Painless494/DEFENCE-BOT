@@ -142,7 +142,7 @@ function getDmModes(guildId) {
 // Blitz-convert rows for attackers with no linked Discord account are
 // attributed to the plan's creator and tagged "NOT LINKED"; those are
 // placeholders, not real assignments, so they are skipped here.
-function getAssignedUsersByNation(guildId, nowIso = new Date().toISOString()) {
+function getAssignedUsersByNation(guildId, nowIso = new Date(Date.now()).toISOString()) {
   const ph = ACTIVE_ASSIGNMENT_STATUSES.map(() => '?').join(',');
   const rows = query(
     `SELECT target_nation_id, assigned_to_discord_id FROM target_assignments

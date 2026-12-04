@@ -1,6 +1,6 @@
 // ============================================================
 // src/commands/military/assign.js
-// Fix 4: Accept/decline buttons on assignment embeds
+// Assignment embeds (no accept/decline — see assignmentTracker.js)
 //        DM members when assignment is cancelled
 // ============================================================
 
@@ -13,7 +13,7 @@ const { buildNationToDiscordMap, getLinkedDiscordUser } = require('../../utils/n
 const { resolveNation } = require('../../utils/pwApi');
 const { checkPermission } = require('../../utils/permissions');
 
-// Build the assignment embed with Accept/Decline buttons
+// Build the assignment embed
 function buildAssignmentEmbed(nation, assignment, priority, notes, expiresAt, assignedBy) {
   const priorityEmoji = { normal: '🟡', high: '🟠', critical: '🔴' };
   const expiresTs = Math.floor(new Date(expiresAt).getTime() / 1000);
@@ -32,39 +32,20 @@ function buildAssignmentEmbed(nation, assignment, priority, notes, expiresAt, as
     .setTimestamp();
 
   if (notes) embed.addFields({ name: '📝 Instructions', value: notes });
-  if (assignedBy) embed.setFooter({ text: `Assigned by ${assignedBy} • Click Accept or Decline below` });
+  if (assignedBy) embed.setFooter({ text: `Assigned by ${assignedBy} • Accepted automatically when you declare on this target` });
 
   return embed;
 }
 
-// Build Accept/Decline buttons with assignment ID encoded in customId
+// No Accept / Decline buttons any more: the bot marks an assignment "accepted"
+// by itself as soon as the assigned attacker declares war on the target
+// (systems/military/assignmentTracker.js). Only a link to the nation remains.
 function buildAssignmentButtons(assignmentId) {
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`assignment_accept_${assignmentId}`)
-      .setLabel('✅ Accept')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId(`assignment_decline_${assignmentId}`)
-      .setLabel('❌ Decline')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setLabel('View Nation')
-      .setStyle(ButtonStyle.Link)
-      .setURL(`https://politicsandwar.com/nation/id=${assignmentId}`), // fixed below per nation
-  );
+  return buildAssignmentButtonsWithNation(assignmentId, assignmentId);
 }
 
-function buildAssignmentButtonsWithNation(assignmentId, nationId) {
+function buildAssignmentButtonsWithNation(_assignmentId, nationId) {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`assignment_accept_${assignmentId}`)
-      .setLabel('✅ Accept')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId(`assignment_decline_${assignmentId}`)
-      .setLabel('❌ Decline')
-      .setStyle(ButtonStyle.Danger),
     new ButtonBuilder()
       .setLabel('🔗 View Nation')
       .setStyle(ButtonStyle.Link)
@@ -347,25 +328,10 @@ module.exports = {
         return embed;
       });
 
-      // Add action buttons for pending assignments
-      // Build action buttons for pending and accepted assignments
+      // Accepted assignments (auto-accepted on declaration) can be marked complete
       const actionableRows = [];
 
-      const pending  = assignments.filter(a => a.status === 'assigned').slice(0, 3);
       const accepted = assignments.filter(a => a.status === 'accepted').slice(0, 3);
-
-      if (pending.length > 0) {
-        actionableRows.push(
-          new ActionRowBuilder().addComponents(
-            ...pending.map(a =>
-              new ButtonBuilder()
-                .setCustomId(`assignment_accept_${a.id}`)
-                .setLabel(`✅ Accept #${a.id}`)
-                .setStyle(ButtonStyle.Success)
-            )
-          )
-        );
-      }
 
       if (accepted.length > 0) {
         actionableRows.push(

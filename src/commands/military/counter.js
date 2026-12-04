@@ -3,13 +3,12 @@
 // Detect when alliance members are attacked and assign counters
 // ============================================================
 
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { resolveNation, getAllianceMembers, getNationWars } = require('../../utils/pwApi');
-const { paginateLines, packEmbedMessages } = require('../../utils/embedPaging');
 const { attackerRange } = require('../../utils/warRange');
-const { rankCounters, rankedEntries, militaryLine } = require('../../utils/counterRanking');
+const { rankCounters, paginateRanked, statsLine, cityTag } = require('../../utils/counterRanking');
 const logger = require('../../utils/logger');
 
 module.exports = {
@@ -93,60 +92,83 @@ module.exports = {
         // plus recruit capacity) — NOT by score. See utils/counterRanking.js.
         const ranked = rankCounters(attacker, eligible);
 
-        const embed = new EmbedBuilder()
-          .setTitle(`🛡️ Counter Options — ${attacker.nation_name}`)
-          .setColor(0xe74c3c)
-          .addFields(
-            { name: '⚔️ Enemy Nation', value: `[${attacker.nation_name}](https://politicsandwar.com/nation/id=${attacker.id})`, inline: true },
-            { name: '🏛️ Alliance', value: attacker.alliance?.name || 'None', inline: true },
-            { name: '⭐ Score', value: attacker.score?.toLocaleString() || '?', inline: true },
-            { name: '🪖 Military', value: `✈️ ${attacker.aircraft} | 🚗 ${attacker.tanks} | 👮 ${attacker.soldiers?.toLocaleString()} | 🚢 ${attacker.ships}`, inline: false },
-            { name: '📏 Score Range for Counters', value: `${Math.round(minScore).toLocaleString()} – ${Math.round(maxScore).toLocaleString()}`, inline: false },
-          )
-          .setTimestamp();
-
         const discordMap = buildNationToDiscordMap(interaction.guildId);
         const footer = 'Use /counter assign to assign someone | /assign create to assign as a regular target';
+        const m2 = n => (Number(n) || 0).toLocaleString();
+
+        // One embed PER PAGE; the enemy summary stays on every page so you never lose context.
+        const pageEmbed = (text, i, total) => {
+          const e = new EmbedBuilder()
+            .setTitle(`🛡️ Counter Options — ${attacker.nation_name}${total > 1 ? ` (page ${i + 1}/${total})` : ''}`)
+            .setColor(0xe74c3c)
+            .addFields(
+              { name: '⚔️ Enemy Nation', value: `[${attacker.nation_name}](https://politicsandwar.com/nation/id=${attacker.id})`, inline: true },
+              { name: '🏛️ Alliance', value: attacker.alliance?.name || 'None', inline: true },
+              { name: '⭐ Score · 🏙️ Cities', value: `${attacker.score?.toLocaleString() || '?'} · ${attacker.num_cities ?? '?'}`, inline: true },
+              { name: '🪖 Military', value: `👮 ${m2(attacker.soldiers)} | 🚗 ${m2(attacker.tanks)} | ✈️ ${m2(attacker.aircraft)} | 🚢 ${m2(attacker.ships)}`, inline: false },
+              { name: '📏 Score Range for Counters', value: `${Math.round(minScore).toLocaleString()} – ${Math.round(maxScore).toLocaleString()}`, inline: false },
+            )
+            .setTimestamp();
+          if (text === null) {
+            e.addFields({ name: '❌ Eligible Counters', value: 'No alliance members are currently in range or have open slots.' });
+          } else {
+            e.addFields({ name: '✅ Eligible Counters', value: `**${eligible.length}** member(s) in range with open slots — **best military match first**\n_Ranked by planes → tanks → soldiers → ships vs this enemy, plus recruit capacity (score is not used). ▲ = at least the enemy's amount, ▼ = below._` });
+            e.setDescription(text);
+          }
+          e.setFooter({ text: footer });
+          return e;
+        };
 
         if (eligible.length === 0) {
-          embed.addFields({ name: '❌ Eligible Counters', value: 'No alliance members are currently in range or have open slots.' });
-          embed.setFooter({ text: footer });
-          return interaction.editReply({ content: '', embeds: [embed] });
+          return interaction.editReply({ content: '', embeds: [pageEmbed(null, 0, 1)] });
         }
 
-        // EVERY eligible member is listed. The list is split across as many
-        // embeds (and, if needed, follow-up messages) as it takes so Discord's
-        // limits are never hit: 4096 chars per description, and 6000 chars /
-        // 10 embeds in total per message (see utils/embedPaging.js).
-        embed.addFields({ name: '✅ Eligible Counters', value: `**${eligible.length}** member(s) in range with open slots — **best military match first**\n_Ranked by planes → tanks → soldiers → ships vs this enemy, plus recruit capacity. Score is not used. ▲ = at least the enemy's amount, ▼ = below._`, inline: false });
-
-        const entries = rankedEntries(ranked, r => {
+        // Every eligible member is listed, spread over pages that stay far below Discord's limits.
+        const pages = paginateRanked(ranked, r => {
           const m = r.member;
           const name = String(m.nation_name || m.id).slice(0, 40);
           const grow = r.tier === 3
             ? `\n└ 🌱 can still add ✈️ +${r.headroom.aircraft.toLocaleString()} 🚗 +${r.headroom.tanks.toLocaleString()}`
             : '';
           return `• **[${name}](https://politicsandwar.com/nation/id=${m.id})**${discordMap.get(m.id) ? ` <@${discordMap.get(m.id)}>` : ''} — Match **${r.rating}%**\n` +
-                 `└ ${militaryLine(r)} | 🎯 ${m.openSlots} slot(s) | ⭐ ${Math.round(m.score).toLocaleString()}${grow}`;
+                 `└ ${statsLine(r)} | 🎯 ${m.openSlots} slot(s) | ⭐ ${Math.round(m.score).toLocaleString()}${grow}`;
         });
-        const pages = paginateLines(entries);
-        const listEmbeds = pages.map((text, i) => {
-          const e = new EmbedBuilder().setColor(0xe74c3c).setDescription(text);
-          if (pages.length > 1) e.setTitle(`Eligible Counters — page ${i + 1}/${pages.length}`);
-          return e;
-        });
-        listEmbeds[listEmbeds.length - 1].setFooter({ text: footer });
 
-        const messages = packEmbedMessages([embed, ...listEmbeds]);
-        await interaction.editReply({ content: '', embeds: messages[0] });
-        for (const embeds of messages.slice(1)) {
+        let current = 0;
+        const buttons = (disabled = false) => {
+          const last = pages.length - 1;
+          return new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('cfind_first').setEmoji('⏮️').setStyle(ButtonStyle.Secondary).setDisabled(disabled || current === 0),
+            new ButtonBuilder().setCustomId('cfind_prev').setEmoji('◀️').setLabel('Prev').setStyle(ButtonStyle.Primary).setDisabled(disabled || current === 0),
+            new ButtonBuilder().setCustomId('cfind_page').setLabel(`${current + 1}/${pages.length}`).setStyle(ButtonStyle.Secondary).setDisabled(true),
+            new ButtonBuilder().setCustomId('cfind_next').setLabel('Next').setEmoji('▶️').setStyle(ButtonStyle.Primary).setDisabled(disabled || current === last),
+            new ButtonBuilder().setCustomId('cfind_last').setEmoji('⏭️').setStyle(ButtonStyle.Secondary).setDisabled(disabled || current === last),
+          );
+        };
+        const view = () => ({ content: '', embeds: [pageEmbed(pages[current], current, pages.length)], components: pages.length > 1 ? [buttons()] : [] });
+
+        const message = await interaction.editReply(view());
+        if (pages.length <= 1 || !message?.createMessageComponentCollector) return;
+
+        // Page with buttons (only the person who ran the command can turn pages)
+        const collector = message.createMessageComponentCollector({ componentType: ComponentType.Button, time: 14 * 60 * 1000 });
+        collector.on('collect', async btn => {
           try {
-            await interaction.followUp({ embeds });
+            if (btn.user.id !== interaction.user.id) {
+              return btn.reply({ content: 'Only the person who ran this command can turn the pages — run `/counter find` yourself to get your own copy.', flags: 64 });
+            }
+            const last = pages.length - 1;
+            if (btn.customId === 'cfind_first') current = 0;
+            else if (btn.customId === 'cfind_prev') current = Math.max(0, current - 1);
+            else if (btn.customId === 'cfind_next') current = Math.min(last, current + 1);
+            else if (btn.customId === 'cfind_last') current = last;
+            await btn.update(view());
           } catch (err) {
-            logger.error(`/counter find follow-up failed: ${err.message}`);
-            break;
+            logger.error(`/counter find paging error: ${err.message}`);
           }
-        }
+        });
+        // Buttons stop working after a while — remove them instead of leaving dead ones
+        collector.on('end', () => { interaction.editReply({ components: [] }).catch(() => {}); });
         return;
       } catch (err) {
         logger.error(`/counter find error: ${err.stack || err.message}`);
@@ -198,21 +220,13 @@ module.exports = {
           { name: '⭐ Enemy Score',     value: attacker.score?.toLocaleString() || '?', inline: true },
           { name: '🪖 Enemy Military',  value: `✈️ ${attacker.aircraft || 0} | 🚗 ${attacker.tanks || 0} | 🚀 ${attacker.missiles || 0} | ☢️ ${attacker.nukes || 0}`, inline: true },
         )
-        .setFooter({ text: `Assignment ID: #${assignmentId} | Click a button below to respond` })
+        .setFooter({ text: `Assignment ID: #${assignmentId} | Accepted automatically when you declare war on them` })
         .setTimestamp();
 
       if (notes) embed.addFields({ name: '📝 Notes', value: notes });
 
-      // Buttons for Accept / Decline
+      // No Accept/Decline: it is accepted automatically when they declare on the target
       const buttons = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId(`assignment_accept_${assignmentId}`)
-          .setLabel('✅ Accept Counter')
-          .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-          .setCustomId(`assignment_decline_${assignmentId}`)
-          .setLabel('❌ Decline')
-          .setStyle(ButtonStyle.Danger),
         new ButtonBuilder()
           .setLabel('🔗 View Target')
           .setStyle(ButtonStyle.Link)
@@ -225,10 +239,10 @@ module.exports = {
         components: [buttons],
       });
 
-      // DM the member WITH buttons
+      // DM the member
       try {
         await member.send({
-          content: `🛡️ You have a **counter assignment** in **${interaction.guild.name}**! Please accept or decline:`,
+          content: `🛡️ You have a **counter assignment** in **${interaction.guild.name}**! It is marked accepted automatically once you declare war on the target:`,
           embeds: [embed],
           components: [buttons],
         });

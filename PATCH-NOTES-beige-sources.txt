@@ -89,3 +89,68 @@ D. /coalition compare
    score-band breakdown. "No overlap" is reported instead of a fake result.
 
 TESTS: npm test (Node 22+) — 6 suites, no dependencies needed.
+
+
+======================================================================
+ROUND 3 — COUNTER LISTS RANKED BY MILITARY, NOT SCORE
+======================================================================
+Problem: /counter find sorted by SCORE (high to low) and called it "strongest
+first"; the war-alert "counter options" sorted by open slots only; the
+Counter button sorted by aircraft only. Big-score nations with almost no army
+were listed first.
+Fix: src/utils/counterRanking.js, used by all three. Order of importance:
+planes > tanks > soldiers > ships (relative to THE ENEMY'S numbers), plus a
+smaller bonus for recruit capacity (unused MMR room for the member's cities).
+Tiers: 💪 out-guns (planes AND tanks) > ⚖️ competitive (planes OR tanks)
+> 🌱 can out-build > ⬇️ weaker. Score is not used.
+Each entry shows a Match % and ▲/▼ per unit vs the enemy.
+
+
+======================================================================
+ROUND 4 — COUNTER PAGES, CITY COUNT, UNIT ORDER, PING SWITCH
+======================================================================
+/counter find   one embed per page with ⏮ ◀ [n/N] ▶ ⏭ buttons instead of a
+                stack of embeds. Only the person who ran it can turn pages;
+                buttons are removed after ~14 min. The enemy summary stays on
+                every page. Tier headers continue across pages "(cont.)".
+All counter lists (find, war alert, Counter button) now show 🏙️ cities and use
+                the unit order 👮 soldiers · 🚗 tanks · ✈️ planes · 🚢 ships
+                (display order only; ranking still weighs planes/tanks first).
+/alerts pings   (government/admin) switch the @military-role ping off/on for
+                BEIGE alerts or ENEMY BUILD-UP alerts. Default ON (unchanged).
+                Alerts are still posted; DMs (assigned / ALL / /mybeige) are
+                not affected. Shown in /alerts view and /beigestatus.
+
+
+======================================================================
+ROUND 5 — BLITZ PLAN → WAR ROOMS, EDITABLE PLANS, AUTO-LINKING, AUTO-ACCEPT
+======================================================================
+EDITABLE PLANS   /blitzplan generate now saves the plan as a DRAFT.
+   view (paged) · move · add · remove · swap · export. Every edit is checked:
+   war range, max 3 attackers per target, max 5 targets per attacker, no
+   duplicates. Hand edits are marked ✏️. Tables: blitz_plans, blitz_plan_pairs.
+CONVERT          /blitzplan convert now converts THE SAVED (edited) draft:
+   - blitz operation (status active, so /blitz ping|ready|list work)
+   - assignments (as before)
+   - a PLANNED WAR ROOM for every target, attackers added as planned members
+     and @mentioned in the room; cards activate as they declare
+   - war_rooms:false to skip rooms; dm_attackers:true to ALSO DM each attacker
+     one message with all their targets (default OFF, no buttons)
+   - runs auto-link first so more attackers are linked
+   - the summary says exactly what happened (it used to claim the assignments
+     were "sent" to members; nothing was sent)
+   Bugs fixed on the way: convert without launch_time used to crash (NOT NULL),
+   and /blitz view|list|ping showed 1970 for a blitz with no launch time.
+CATEGORY OVERFLOW  war rooms (auto, manual, planned, watch) use
+   systems/military/warRoomCategories.js: when a category holds 50 channels the
+   bot creates "<name> (2)", "(3)"... with the same permissions and continues.
+AUTO-LINKING     systems/links/autoLink.js reads the Discord on each nation page
+   and links it to the server member (ID or username). Runs at startup, every
+   30 min, when someone joins, before a convert, and with /link sync. Account
+   changes are followed; a nation page beats a stale/wrong manual link; no
+   Discord on the page = existing link untouched. /link set is a fallback.
+ASSIGNMENTS      No Accept/Decline buttons anywhere. systems/military/
+   assignmentTracker.js checks every minute (only when open assignments exist)
+   and marks an assignment accepted as soon as the attacker has an active war
+   against the target. Old DMs with buttons still work.
+NEW TABLES       blitz_plans, blitz_plan_pairs.   NEW EVENT  guildMemberAdd.

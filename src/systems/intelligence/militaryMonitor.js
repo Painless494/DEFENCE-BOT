@@ -17,6 +17,7 @@ const { EmbedBuilder } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 const { pwQuery, MEMBER_POSITIONS } = require('../../utils/pwApi');
 const A = require('../../utils/buildupAnalysis');
+const { isPingEnabled } = require('../../utils/pingSettings');
 const logger = require('../../utils/logger');
 
 // Per-nation thresholds (individually watched nations only)
@@ -245,7 +246,7 @@ async function processGuildMilitaryChanges(client, guildId) {
     if (!channel) return;   // snapshots are still collected so the graphs are ready when a channel is set
 
     const roleRow = queryOne(`SELECT discord_role_id FROM guild_roles WHERE guild_id = ? AND role_type = 'military'`, [guildId]);
-    const ping = roleRow ? `<@&${roleRow.discord_role_id}>` : '';
+    const ping = roleRow && isPingEnabled(guildId, 'buildup') ? `<@&${roleRow.discord_role_id}>` : '';
 
     // 1) ALLIANCE-wide
     for (const e of enemies) {

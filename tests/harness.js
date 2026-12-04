@@ -63,9 +63,19 @@ const chain = () => new Proxy(function () {}, {
     return (...args) => { args.forEach(a => { if (typeof a === 'function') a(chain()); }); return chain(); };
   },
 });
+class FakeButton {
+  constructor() { this.data = {}; }
+  setCustomId(v) { this.data.custom_id = v; return this; } setLabel(v) { this.data.label = v; return this; }
+  setEmoji(v) { this.data.emoji = v; return this; } setStyle(v) { this.data.style = v; return this; }
+  setDisabled(v = true) { this.data.disabled = v; return this; } setURL(v) { this.data.url = v; return this; }
+}
+class FakeRow { constructor() { this.components = []; } addComponents(...c) { this.components.push(...c.flat()); return this; } }
+class FakeAttachment { constructor(buf, opts) { this.buffer = buf; this.name = opts?.name; } }
 const fakeDiscord = {
+  AttachmentBuilder: FakeAttachment, ButtonBuilder: FakeButton, ActionRowBuilder: FakeRow,
+  ButtonStyle: { Primary: 1, Secondary: 2, Success: 3, Danger: 4, Link: 5 }, ComponentType: { Button: 2 },
   EmbedBuilder: FakeEmbed, SlashCommandBuilder: function () { return chain(); },
-  PermissionFlagsBits: { Administrator: 8n }, Events: {},
+  PermissionFlagsBits: { Administrator: 8n, ViewChannel: 1024n, SendMessages: 2048n, ManageChannels: 16n }, ChannelType: { GuildText: 0, GuildCategory: 4 }, Events: { GuildMemberAdd: 'guildMemberAdd', ClientReady: 'clientReady', InteractionCreate: 'interactionCreate' },
 };
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
@@ -79,6 +89,21 @@ async function fakePwQuery(q, vars) {
   const wrap = list => ({ nations: { data: list, paginatorInfo: { hasMorePages: false } } });
   if (q.includes('BeigeAlliances')) return wrap(world.nations.filter(n => matchAlliance(n, vars.ids)));
   if (q.includes('BeigeNations')) return wrap(world.nations.filter(n => vars.ids.map(String).includes(String(n.id))));
+  if (q.includes('AutoLink')) {
+    world.autoLinkCalls = (world.autoLinkCalls || 0) + 1;
+    const wanted = (/alliance_position\s+([a-z_ ]+)\}/.exec(q)?.[1] || '').trim().split(/\s+/).filter(Boolean);
+    const schema = world.discordSchema || ['discord', 'discord_id'];
+    if (wanted.some(f => !schema.includes(f))) return undefined;        // unknown field -> no data
+    const all = world.nations.filter(n => matchAlliance(n, vars.id));
+    return { nations: { data: all.map(n => ({ id: n.id, nation_name: n.nation_name, num_cities: n.num_cities, alliance_id: n.alliance_id, alliance_position: n.alliance_position,
+      ...(wanted.includes('discord') ? { discord: n.discord } : {}), ...(wanted.includes('discord_id') ? { discord_id: n.discord_id } : {}) })), paginatorInfo: { hasMorePages: false } } };
+  }
+  if (q.includes('AssignmentWars')) {
+    world.warQueries = (world.warQueries || 0) + 1;
+    if (world.warsDown) return undefined;
+    const ids = vars.ids.map(String);
+    return { wars: { data: (world.wars || []).filter(w => ids.includes(String(w.attid)) || ids.includes(String(w.defid))), paginatorInfo: { hasMorePages: false } } };
+  }
   if (q.includes('query T(')) {
     if (world.treatiesDown) return undefined;
     if (q.includes('approved') && world.rejectApproved) throw new Error('Cannot query field "approved" on type "Treaty"');
@@ -122,12 +147,39 @@ async function freshDb() {
   return db;
 }
 
+// ── fake guild (channels, categories, members) ──
+class Coll extends Map {
+  filter(fn) { const o = new Coll(); for (const [k, v] of this) if (fn(v, k)) o.set(k, v); return o; }
+  find(fn) { for (const v of this.values()) if (fn(v)) return v; }
+  map(fn) { return [...this.values()].map(fn); }
+  some(fn) { for (const v of this.values()) if (fn(v)) return true; return false; }
+}
+const member = (id, username, extra = {}) => ({ id, user: { username, discriminator: '0', bot: false }, ...extra });
+function makeGuild({ id = 'g1', name = 'Test', members = [] } = {}) {
+  let n = 5000; const sent = [];
+  const guild = { id, name, sent, memberCount: members.length };
+  const mk = (type, opts = {}) => {
+    const ch = { id: String(n++), name: opts.name, type, parentId: opts.parent || null, position: opts.position || 0, topic: opts.topic,
+      permissionOverwrites: { cache: new Coll((opts.permissionOverwrites || []).map(o => [o.id, o])),
+        create: async (uid, perms) => { ch.permissionOverwrites.cache.set(uid, { id: uid, type: 1, allow: perms, deny: {} }); }, edit: async () => {}, delete: async () => {} },
+      send: async m => { sent.push({ channel: ch.id, ...m }); return { id: 'm' + (n++), pin: async () => {}, delete: async () => {} }; },
+      messages: { fetch: async () => null }, toString() { return `<#${ch.id}>`; }, setParent: async () => {}, delete: async () => {} };
+    guild.channels.cache.set(ch.id, ch); return ch;
+  };
+  guild.channels = { cache: new Coll(), create: async opts => mk(opts.type, opts) };
+  guild.roles = { everyone: { id: 'everyone' }, cache: new Coll() };
+  guild.members = { cache: new Coll(members.map(m => [m.id, m])), fetch: async () => guild.members.cache };
+  guild.mkChannel = (type, opts) => mk(type, opts);
+  return guild;
+}
+
 // ── fake Discord client that records everything sent ──
-function makeClient({ channelId = 'chan1', blockedDmUsers = [] } = {}) {
+function makeClient({ channelId = 'chan1', blockedDmUsers = [], guild = null } = {}) {
   const sent = { channel: [], dm: [] };
   const channel = { id: channelId, send: async m => { sent.channel.push(m); } };
   return {
     sent,
+    guilds: { cache: new Map(guild ? [[guild.id, guild]] : []) },
     channels: { cache: new Map([[channelId, channel]]) },
     users: { fetch: async id => ({ id, send: async m => { if (blockedDmUsers.includes(id)) { const e = new Error('Cannot send messages to this user'); e.code = 50007; throw e; } sent.dm.push({ userId: id, ...m }); } }) },
   };
@@ -145,4 +197,4 @@ function nation(over = {}) {
   };
 }
 
-module.exports = { clock, world, freshDb, makeClient, nation, ROOT };
+module.exports = { clock, world, freshDb, makeClient, makeGuild, member, nation, ROOT };

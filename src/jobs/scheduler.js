@@ -3,6 +3,8 @@
 // ============================================================
 
 const cron = require('node-cron');
+const { syncAllGuilds: syncAutoLinks } = require('../systems/links/autoLink');
+const { checkAssignmentDeclarations } = require('../systems/military/assignmentTracker');
 const logger = require('../utils/logger');
 const { checkBeigeExits } = require('./beigeJob');
 const { generateDailyReport } = require('./reportJob');
@@ -22,11 +24,23 @@ async function startAllJobs(client) {
     await checkBeigeExits(client);
     await checkAllianceDefense(client);
     await checkDnrViolations(client);
+    await syncAutoLinks(client);          // link members to nations from their nation pages
   }, 10000);
+
+  // Auto-link members <-> nations every 30 minutes (nation page Discord field)
+  cron.schedule('*/30 * * * *', async () => {
+    await syncAutoLinks(client);
+  });
 
   // Defense check every 60 seconds
   cron.schedule('* * * * *', async () => {
     await checkAllianceDefense(client);
+  });
+
+  // Auto-accept assignments as soon as the assigned attacker declares on the target (every minute;
+  // does nothing and makes no API calls when there are no open assignments)
+  cron.schedule('* * * * *', async () => {
+    await checkAssignmentDeclarations();
   });
 
   // War room attack reports every 8 seconds. Safe under a 15k/day VIP quota

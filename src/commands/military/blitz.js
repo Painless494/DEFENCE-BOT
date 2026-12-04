@@ -6,6 +6,11 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { query, run, queryOne } = require('../../utils/database');
 
+// launch_time is '' when a blitz was created without one (e.g. /blitzplan convert)
+const launchStamp = b => (b.launch_time ? Math.floor(new Date(b.launch_time).getTime() / 1000) : null);
+const launchRel   = ts => (ts ? `<t:${ts}:R> (<t:${ts}:f>)` : '_not set yet_');
+const launchFull  = ts => (ts ? `<t:${ts}:F>\n<t:${ts}:R>` : '_Not set yet_');
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('blitz')
@@ -160,7 +165,7 @@ module.exports = {
       }
 
       const lines = blitzes.map(b => {
-        const launchTs = Math.floor(new Date(b.launch_time).getTime() / 1000);
+        const launchTs = launchStamp(b);
         const readyRows = query(
           `SELECT status, COUNT(*) as count FROM blitz_participants WHERE blitz_id = ? GROUP BY status`,
           [b.id]
@@ -170,7 +175,7 @@ module.exports = {
 
         return (
           `💥 **${b.name}** — \`#${b.id}\`\n` +
-          `└ Launch: <t:${launchTs}:R> (<t:${launchTs}:f>)\n` +
+          `└ Launch: ${launchRel(launchTs)}\n` +
           `└ Ready: **${readyCount}/${total}** confirmed` +
           (b.description ? `\n└ _${b.description}_` : '')
         );
@@ -203,7 +208,7 @@ module.exports = {
         [id]
       ).rows;
 
-      const launchTs = Math.floor(new Date(blitz.launch_time).getTime() / 1000);
+      const launchTs = launchStamp(blitz);
 
       const readyList    = participants.filter(p => p.status === 'ready');
       const notReadyList = participants.filter(p => p.status === 'not_ready');
@@ -213,7 +218,7 @@ module.exports = {
         .setTitle(`💥 ${blitz.name} — Blitz #${blitz.id}`)
         .setColor(0xe74c3c)
         .addFields(
-          { name: '⏰ Launch Time', value: `<t:${launchTs}:F>\n<t:${launchTs}:R>`, inline: true },
+          { name: '⏰ Launch Time', value: launchFull(launchTs), inline: true },
           { name: '📊 Status', value: blitz.status, inline: true },
           { name: '👤 Created By', value: `<@${blitz.created_by}>`, inline: true },
         )
@@ -305,7 +310,7 @@ module.exports = {
       );
       if (!blitz) return interaction.reply({ content: `❌ Active blitz #${id} not found.`, flags: 64 });
 
-      const launchTs = Math.floor(new Date(blitz.launch_time).getTime() / 1000);
+      const launchTs = launchStamp(blitz);
 
       // Get military role to ping
       const roleRow = queryOne(
@@ -318,7 +323,7 @@ module.exports = {
         .setTitle(`💥 BLITZ ALERT — ${blitz.name}`)
         .setColor(0xe74c3c)
         .setDescription(
-          `**Launch Time:** <t:${launchTs}:F> (<t:${launchTs}:R>)\n\n` +
+          `**Launch Time:** ${launchTs ? `<t:${launchTs}:F> (<t:${launchTs}:R>)` : '_not set yet — wait for the go order_'}\n\n` +
           (blitz.description ? `**Targets:** ${blitz.description}\n\n` : '') +
           (message ? `**Message:** ${message}\n\n` : '') +
           `Use \`/blitz ready ${id}\` to confirm your status!`

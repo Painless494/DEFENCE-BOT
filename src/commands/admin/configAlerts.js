@@ -8,6 +8,7 @@ const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('disc
 const { run, query, queryOne } = require('../../utils/database');
 const { checkPermission } = require('../../utils/permissions');
 const sources = require('../../systems/beige/beigeSources');
+const { PING_TYPES, isPingEnabled, setPingEnabled } = require('../../utils/pingSettings');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -45,6 +46,26 @@ module.exports = {
         )
     )
 
+    // /alerts pings — leadership switch for @role mentions
+    .addSubcommand(sub =>
+      sub.setName('pings')
+        .setDescription('(Leadership) Turn the @military-role ping on or off for alliance alerts')
+        .addStringOption(opt =>
+          opt.setName('alert')
+            .setDescription('Which alerts?')
+            .setRequired(true)
+            .addChoices(
+              { name: 'Beige alerts', value: 'beige' },
+              { name: 'Enemy build-up alerts', value: 'buildup' },
+            )
+        )
+        .addBooleanOption(opt =>
+          opt.setName('enabled')
+            .setDescription('true = ping the military role · false = post the alert without pinging')
+            .setRequired(true)
+        )
+    )
+
     // /alerts view
     .addSubcommand(sub =>
       sub.setName('view')
@@ -74,6 +95,23 @@ module.exports = {
       }[mode];
       return interaction.reply({
         content: `✅ Alliance beige DMs set to ${text}\n\n⭐ Your personal \`/mybeige\` subscriptions are **not** affected — they always DM you.`,
+        flags: 64,
+      });
+    }
+
+    // Leadership: switch the role ping on/off per alert type
+    if (sub === 'pings') {
+      if (!checkPermission(interaction, 'government')) {
+        return interaction.reply({ content: '❌ Only government / admin roles can change ping settings.', flags: 64 });
+      }
+      const type = interaction.options.getString('alert');
+      const enabled = interaction.options.getBoolean('enabled');
+      setPingEnabled(interaction.guildId, type, enabled);
+      return interaction.reply({
+        content: enabled
+          ? `🔔 **${PING_TYPES[type]}** will ping the military role again.`
+          : `🔕 **${PING_TYPES[type]}** will no longer ping the military role. The alerts are still posted in the channel` +
+            `${type === 'beige' ? ', and members who chose DMs (/alerts beige mode, /mybeige) still get them' : ''}.`,
         flags: 64,
       });
     }
@@ -134,6 +172,11 @@ module.exports = {
           {
             name: '⭐ Your personal beige list',
             value: `${counts.nations}/${sources.LIMITS.nations} nations · ${counts.alliances}/${sources.LIMITS.alliances} alliances — always DMs you, independent of the mode above.\nManage with \`/mybeige\`.`,
+          },
+          {
+            name: '🔔 Role pings (server setting)',
+            value: Object.entries(PING_TYPES).map(([k, label]) => `${label}: **${isPingEnabled(interaction.guildId, k) ? 'ON' : 'OFF'}**`).join(' · ') +
+                   '\nLeadership can change this with `/alerts pings`.',
           },
           {
             name: '💡 Admins',

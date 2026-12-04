@@ -11,7 +11,7 @@ const { buildNationToDiscordMap } = require('../../utils/nationLink');
 const { isLegitimateCounter, syncTreatiesFromPW } = require('../../utils/counterDetector');
 const { removeMemberFromWarRoom, isInactiveNation, daysSinceActive, closeWarRoomForInactivity, getWatchedNationWars } = require('../military/warRoomManager');
 const { attackerRange } = require('../../utils/warRange');
-const { rankCounters, militaryLine, TIERS } = require('../../utils/counterRanking');
+const { rankCounters, statsLine, TIERS } = require('../../utils/counterRanking');
 const logger = require('../../utils/logger');
 
 const checking       = new Set();
@@ -166,7 +166,7 @@ async function sendDefenseAlert(channel, guildId, war, defender, attacker, defDi
       .map(r => {
         const m = r.member;
         const dId = discordMap.get(m.id) || discordMap.get(String(m.id));
-        return `${TIERS[r.tier].emoji} ${dId ? `<@${dId}>` : `**${String(m.nation_name).slice(0, 30)}**`} — **${r.rating}%** · ${militaryLine(r)} · ${m.openSlots} slot(s)`;
+        return `${TIERS[r.tier].emoji} ${dId ? `<@${dId}>` : `**${String(m.nation_name).slice(0, 30)}**`} — **${r.rating}%** · ${statsLine(r)} · ${m.openSlots} slot(s)`;
       });
 
     const embed = new EmbedBuilder()
@@ -178,7 +178,7 @@ async function sendDefenseAlert(channel, guildId, war, defender, attacker, defDi
         { name: '🪖 Their Military', value: `👮 ${(defender.soldiers||0).toLocaleString()} | 🚗 ${(defender.tanks||0).toLocaleString()} | ✈️ ${defender.aircraft||0} | 🚢 ${defender.ships||0}\n🚀 ${defender.missiles||0} | ☢️ ${defender.nukes||0}`, inline: true },
         { name: '\u200b', value: '\u200b', inline: false },
         { name: '⚔️ Attacker',       value: `**[${attacker.nation_name}](https://politicsandwar.com/nation/id=${attacker.id})**\nAlliance: ${attacker.alliance?.name||'None'}\nScore: ${attacker.score?.toLocaleString()||'?'}\n❤️ Resistance: **${(isCounter ? war.att_resistance : war.def_resistance) ?? '?'}/100**`, inline: true },
-        { name: '🪖 Enemy Military', value: `👮 ${(attacker.soldiers||0).toLocaleString()} | 🚗 ${(attacker.tanks||0).toLocaleString()} | ✈️ ${attacker.aircraft||0} | 🚢 ${attacker.ships||0}\n🚀 ${attacker.missiles||0} | ☢️ ${attacker.nukes||0}`, inline: true },
+        { name: '🪖 Enemy Military', value: `🏙️ ${attacker.num_cities ?? '?'} cities\n👮 ${(attacker.soldiers||0).toLocaleString()} | 🚗 ${(attacker.tanks||0).toLocaleString()} | ✈️ ${attacker.aircraft||0} | 🚢 ${attacker.ships||0}\n🚀 ${attacker.missiles||0} | ☢️ ${attacker.nukes||0}`, inline: true },
         { name: `✅ Best Counters (top ${counters.length} by military match)`, value: counters.length > 0 ? counters.join('\n').slice(0, 1020) : '❌ No members in range', inline: false },
       )
       .setFooter({ text: `War ID: ${war.id} | MAP not available via API — check war page` })

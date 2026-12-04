@@ -40,7 +40,8 @@ const CATEGORIES = {
       { cmd: '/mybeige alliance remove', desc: 'Remove an alliance from your personal list' },
       { cmd: '/mybeige list',          desc: 'Your personal list with live beige status' },
       { cmd: '/alerts beige mode',     desc: 'DMs for ALLIANCE-tracked targets: ASSIGNED (default) · ALL (officers) · OFF. Does not affect /mybeige' },
-      { cmd: '/alerts view',           desc: 'See your DM mode, personal list usage and alert timings' },
+      { cmd: '/alerts view',           desc: 'See your DM mode, personal list usage, alert timings and ping settings' },
+      { cmd: '/alerts pings',          desc: '(Leadership) Turn the @military-role ping on/off for beige alerts or enemy build-up alerts — alerts still post, DMs unaffected' },
     ],
   },
   intel: {
@@ -79,12 +80,12 @@ const CATEGORIES = {
     role: '🔒 Military+',
     color: 0xe74c3c,
     commands: [
-      { cmd: '/assign create',       desc: 'Assign a target to a member — they get Accept/Decline buttons via DM' },
+      { cmd: '/assign create',       desc: 'Assign a target to a member — it is marked accepted automatically when they declare on it' },
       { cmd: '/assign list',         desc: 'View all active target assignments' },
       { cmd: '/assign mine',         desc: 'View your own assignments with one-click buttons' },
       { cmd: '/assign complete',     desc: 'Mark your assignment as completed' },
       { cmd: '/assign cancel',       desc: 'Cancel an assignment — member is DM\'d with the reason' },
-      { cmd: '/counter find',        desc: 'Find who can counter-attack a specific enemy nation' },
+      { cmd: '/counter find',        desc: 'Everyone who can counter an enemy nation, best military match first (planes → tanks → soldiers → ships), with city counts. Use the buttons to turn pages' },
       { cmd: '/counter assign',      desc: 'Assign a member to counter a specific attacker' },
       { cmd: '/counter check',       desc: 'See which members are currently under attack' },
       { cmd: '/reserve add',         desc: 'Reserve a target to prevent double-attacks' },
@@ -101,8 +102,14 @@ const CATEGORIES = {
     role: '🔒 Military+',
     color: 0xc0392b,
     commands: [
-      { cmd: '/blitzplan generate',  desc: 'Auto-pair your members with enemy targets by war range + threat level' },
-      { cmd: '/blitzplan convert',   desc: 'Convert a generated plan into a real blitz operation' },
+      { cmd: '/blitzplan generate',  desc: 'Smart plan (war range + threat level), SAVED as an editable draft' },
+      { cmd: '/blitzplan view',      desc: 'Browse the draft by target or by attacker (page buttons)' },
+      { cmd: '/blitzplan move',      desc: 'Edit: move an attacker to another enemy (war range + slot rules enforced)' },
+      { cmd: '/blitzplan add',       desc: 'Edit: add an attacker to an enemy target' },
+      { cmd: '/blitzplan remove',    desc: 'Edit: take an attacker off a target' },
+      { cmd: '/blitzplan swap',      desc: 'Edit: two attackers trade targets' },
+      { cmd: '/blitzplan export',    desc: 'Download the draft (with your edits) as CSV' },
+      { cmd: '/blitzplan convert',   desc: 'Turn the edited draft into assignments + a planned war room per target (new categories are created automatically when one is full). Optional: dm_attackers' },
       { cmd: '/blitz create',        desc: 'Create a timed blitz with launch countdown' },
       { cmd: '/blitz list',          desc: 'View all active blitz operations' },
       { cmd: '/blitz view',          desc: 'View full details and readiness of a blitz' },
@@ -146,7 +153,8 @@ const CATEGORIES = {
     role: '✅ Everyone',
     color: 0x2ecc71,
     commands: [
-      { cmd: '/link set',      desc: 'Link your Discord account to your P&W nation — enables mentions and auto-assignment' },
+      { cmd: '/link sync',     desc: '(Military+) Links are AUTOMATIC from the Discord on each nation page — run this to re-read now and see who is missing' },
+      { cmd: '/link set',      desc: 'Manual fallback only — normally your nation page Discord username links you automatically' },
       { cmd: '/link remove',    desc: 'Unlink your nation from your Discord account' },
       { cmd: '/link check',     desc: 'Check which nation a Discord member has linked' },
       { cmd: '/link list',      desc: 'Show all linked members (Military+ only)' },
@@ -243,7 +251,7 @@ module.exports = {
         value:
           '• Names, IDs, and P&W links all work in any nation/alliance field\n' +
           '• Spelling is case-insensitive — `rose`, `ROSE`, `Rose` all work\n' +
-          '• Assignment DMs include Accept/Decline buttons — no typing required',
+          '• Assignments are accepted automatically when the attacker declares on the target — no buttons needed',
         inline: false,
       })
       .setFooter({ text: `${Object.values(CATEGORIES).reduce((s, c) => s + c.commands.length, 0)} commands total` })

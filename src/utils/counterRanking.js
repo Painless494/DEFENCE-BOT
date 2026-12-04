@@ -88,12 +88,18 @@ function rankCounters(enemy, members) {
 const short = n => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? Math.round(n / 1e3) + 'k' : n.toLocaleString());
 const arrow = ok => (ok ? '▲' : '▼');
 
-// "✈️ 1,200▲ | 🚗 8,000▲ | 👮 150k▼ | 🚢 20▲"   (▲ = at least the enemy's amount)
+// Units in the order leadership reads them: 👮 soldiers · 🚗 tanks · ✈️ planes · 🚢 ships
+// (▲ = at least the enemy's amount, ▼ = below). Display order only — the RANKING
+// still weighs planes and tanks first.
 function militaryLine(r) {
   const m = r.member;
-  return `✈️ ${short(num(m.aircraft))}${arrow(r.flags.aircraft)} | 🚗 ${short(num(m.tanks))}${arrow(r.flags.tanks)} | ` +
-         `👮 ${short(num(m.soldiers))}${arrow(r.flags.soldiers)} | 🚢 ${short(num(m.ships))}${arrow(r.flags.ships)}`;
+  return `👮 ${short(num(m.soldiers))}${arrow(r.flags.soldiers)} | 🚗 ${short(num(m.tanks))}${arrow(r.flags.tanks)} | ` +
+         `✈️ ${short(num(m.aircraft))}${arrow(r.flags.aircraft)} | 🚢 ${short(num(m.ships))}${arrow(r.flags.ships)}`;
 }
+
+// City count + units, e.g. "🏙️ 28 | 👮 220k▲ | 🚗 16k▲ | ✈️ 1.9k▲ | 🚢 40▼"
+const cityTag = m => `🏙️ ${num(m.num_cities) || '?'}`;
+const statsLine = r => `${cityTag(r.member)} | ${militaryLine(r)}`;
 
 // Entries ready for paginateLines; the first member of each tier carries its header
 function rankedEntries(ranked, formatMember) {
@@ -111,4 +117,31 @@ function rankedEntries(ranked, formatMember) {
   return out;
 }
 
-module.exports = { rankCounters, rankedEntries, militaryLine, potentialUnits, WEIGHTS, TIERS, POTENTIAL_SHARE };
+// Splits the ranked list into pages of at most `limit` characters (one embed
+// description each). A page that starts in the middle of a tier is given a
+// "(cont.)" header so the reader always knows which group they are looking at.
+function paginateRanked(ranked, formatMember, limit = 2800) {
+  const counts = {};
+  for (const r of ranked) counts[r.tier] = (counts[r.tier] || 0) + 1;
+
+  const pages = [];
+  let cur = '';
+  let lastTier = 0;
+  for (const r of ranked) {
+    const text = formatMember(r);
+    const head = tier => `**${TIERS[tier].emoji} ${TIERS[tier].label}`;
+    const first = r.tier !== lastTier;
+    let chunk = (first ? `${head(r.tier)} — ${counts[r.tier]}**\n` : '') + text;
+    if (cur && cur.length + 1 + chunk.length > limit) {
+      pages.push(cur);
+      cur = '';
+      if (!first) chunk = `${head(r.tier)} (cont.)**\n` + text;
+    }
+    cur = cur ? `${cur}\n${chunk}` : chunk;
+    lastTier = r.tier;
+  }
+  if (cur) pages.push(cur);
+  return pages;
+}
+
+module.exports = { rankCounters, rankedEntries, paginateRanked, militaryLine, statsLine, cityTag, potentialUnits, WEIGHTS, TIERS, POTENTIAL_SHARE };

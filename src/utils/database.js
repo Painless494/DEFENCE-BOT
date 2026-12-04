@@ -58,6 +58,7 @@ async function connectDatabase() {
   addWarRoomTables();
   addBeigeSourceTables();
   addBuildupTables();
+  addBlitzPlanTables();
   logger.info(`Database ready at: ${DB_PATH}`);
 }
 
@@ -347,7 +348,7 @@ function migrateWarRoomMembersUnique() {
   }
 }
 
-module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable, addBeigeSourceTables, addBuildupTables };
+module.exports = { connectDatabase, query, run, queryOne, saveDatabase, addPhase6Tables, addPhase7Tables, addPhase9Tables, addPhase10Tables, addPhase12Tables, addNationLinksTable, addSpyTables, addDnrTable, addBeigeSourceTables, addBuildupTables, addBlitzPlanTables };
 
 // NOTE: This function is appended — new tables added in Phase 6
 // Call addPhase6Tables() from connectDatabase if needed,
@@ -656,5 +657,49 @@ function addBuildupTables() {
     `);
   } catch (err) {
     logger.error(`addBuildupTables: ${err.message}`);
+  }
+}
+
+
+// ============================================================
+// STORED BLITZ PLANS (additive)
+// /blitzplan generate now SAVES the plan as a draft so it can be edited
+// (move / add / remove / swap attackers) before /blitzplan convert turns it
+// into assignments and planned war rooms.
+// ============================================================
+function addBlitzPlanTables() {
+  if (!db) return;
+  try {
+    db.run(`
+      CREATE TABLE IF NOT EXISTS blitz_plans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        enemy_alliance_id INTEGER NOT NULL,
+        enemy_alliance_name TEXT,
+        created_by TEXT,
+        status TEXT NOT NULL DEFAULT 'draft',
+        blitz_id INTEGER,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+      );
+      CREATE TABLE IF NOT EXISTS blitz_plan_pairs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plan_id INTEGER NOT NULL,
+        target_id INTEGER NOT NULL,
+        target_name TEXT,
+        target_score REAL,
+        target_cities INTEGER,
+        target_order INTEGER DEFAULT 0,
+        attacker_id INTEGER NOT NULL,
+        attacker_name TEXT,
+        attacker_score REAL,
+        attacker_cities INTEGER,
+        source TEXT NOT NULL DEFAULT 'auto',
+        UNIQUE(plan_id, target_id, attacker_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_blitz_plan_pairs_plan ON blitz_plan_pairs(plan_id);
+    `);
+  } catch (err) {
+    logger.error(`addBlitzPlanTables: ${err.message}`);
   }
 }
