@@ -313,10 +313,14 @@ async function searchAllianceByName(name) {
 // ─────────────────────────────────────────────────────────────
 // ALLIANCE MEMBERS — excludes applicants
 // ─────────────────────────────────────────────────────────────
-async function getAllianceMembers(allianceId) {
+// { fresh: true } skips the 10-minute cache (used when a plan is converted) and throws if the API gives
+// no data, so an outage can never look like "everyone left".
+async function getAllianceMembers(allianceId, { fresh = false } = {}) {
   const key = `alliance_members_${allianceId}`;
-  const hit = getFromCache(key);
-  if (hit) return hit;
+  if (!fresh) {
+    const hit = getFromCache(key);
+    if (hit) return hit;
+  }
 
   // We query nations() directly (not nested inside alliances) because the
   // nested nations field in the alliance query does NOT return missiles or nukes.
@@ -348,6 +352,7 @@ async function getAllianceMembers(allianceId) {
     }
   `, { allianceId: [parseInt(allianceId)] });
 
+  if (fresh && !data?.nations) throw new Error('P&W API returned no nation data');
   const all     = data?.nations?.data || [];
   const members = all.filter(n =>
     MEMBER_POSITIONS.includes((n.alliance_position || '').toUpperCase())

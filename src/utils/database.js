@@ -699,6 +699,16 @@ function addBlitzPlanTables() {
       );
       CREATE INDEX IF NOT EXISTS idx_blitz_plan_pairs_plan ON blitz_plan_pairs(plan_id);
     `);
+    // Added later (existing databases keep working): the generation settings, and each pair's matchup
+    const addColumn = (table, column, type) => {
+      const cols = db.exec(`PRAGMA table_info(${table})`);
+      const has = cols.length > 0 && cols[0].values.some(r => r[1] === column);
+      if (!has) db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    };
+    addColumn('blitz_plans', 'opts', 'TEXT');
+    addColumn('blitz_plan_pairs', 'match_class', 'TEXT');
+    addColumn('blitz_plan_pairs', 'match_index', 'REAL');
+    addColumn('blitz_plan_pairs', 'match_reason', 'TEXT');
   } catch (err) {
     logger.error(`addBlitzPlanTables: ${err.message}`);
   }
