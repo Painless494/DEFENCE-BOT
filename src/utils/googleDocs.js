@@ -6,16 +6,23 @@
 // to Google Drive asking Drive to CONVERT it into a Google Doc — tables, colours,
 // headings and links all carry over. Then it sets "anyone with the link can view".
 //
-// Setup (once, ~10 minutes — see PATCH-NOTES / the setup guide):
-//   1. Google Cloud project -> enable "Google Drive API"
-//   2. Create a SERVICE ACCOUNT, make a JSON key
-//   3. (recommended) make a Drive folder, share it with the service account's
-//      email as EDITOR, copy the folder ID from its URL
-//   4. Railway variables:
-//        GOOGLE_SERVICE_ACCOUNT_B64   base64 of the JSON key   (or GOOGLE_SERVICE_ACCOUNT_JSON = the raw JSON)
-//        GOOGLE_DRIVE_FOLDER_ID       optional folder for the docs
-//        GOOGLE_DOC_SHARING           'anyone' (default: link works for anyone who has it) | 'private'
-//   5. /googledocs test   (admin) — creates a test document and reports any problem
+// TWO WAYS TO CONNECT (the bot picks automatically):
+//
+//  A) YOUR OWN GOOGLE ACCOUNT  (recommended — works with any free Gmail)
+//     The bot creates documents AS YOU, in a folder it makes for itself called
+//     "PW Defence Bot Documents" in your Google Drive, using your storage.
+//        GOOGLE_OAUTH_CLIENT_ID
+//        GOOGLE_OAUTH_CLIENT_SECRET
+//        GOOGLE_OAUTH_REFRESH_TOKEN
+//     It only ever touches files it created itself (scope drive.file).
+//
+//  B) SERVICE ACCOUNT  (only useful with a Google Workspace Shared Drive)
+//     A "robot account" has NO storage of its own, so on a normal Drive Google
+//     answers "storage quota exceeded". Variables:
+//        GOOGLE_SERVICE_ACCOUNT_B64 (or _JSON), GOOGLE_DRIVE_FOLDER_ID
+//
+//  Both:  GOOGLE_DOC_SHARING = 'anyone' (default: link works for whoever has it) | 'private'
+//  Check it with /googledocs test (admin).
 //
 // No extra npm packages: uses Node's built-in crypto and fetch.
 // If Google is not configured, or a call fails, every caller falls back to the
@@ -27,14 +34,31 @@ const logger = require('./logger');
 
 const SCOPE = 'https://www.googleapis.com/auth/drive';
 const DEFAULT_TOKEN_URI = 'https://oauth2.googleapis.com/token';
+const FOLDER_NAME = 'PW Defence Bot Documents';
 
 let tokenCache = { token: null, expiresAt: 0, key: null };
+let folderCache = null;                      // folder id for OAuth mode (the bot's own folder)
 
 // ── Configuration ────────────────────────────────────────────
 function loadConfig() {
+  const sharing = (process.env.GOOGLE_DOC_SHARING || 'anyone').toLowerCase() === 'private' ? 'private' : 'anyone';
+
+  // A) the bot's owner's own Google account (preferred when all three are present)
+  const id = (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim();
+  const secret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+  const refresh = (process.env.GOOGLE_OAUTH_REFRESH_TOKEN || '').trim();
+  if (id || secret || refresh) {
+    if (!(id && secret && refresh)) {
+      const missing = [!id && 'GOOGLE_OAUTH_CLIENT_ID', !secret && 'GOOGLE_OAUTH_CLIENT_SECRET', !refresh && 'GOOGLE_OAUTH_REFRESH_TOKEN'].filter(Boolean).join(', ');
+      return { configured: false, reason: `the Google account connection is incomplete — missing ${missing}` };
+    }
+    return { configured: true, mode: 'oauth', clientId: id, clientSecret: secret, refreshToken: refresh, tokenUri: DEFAULT_TOKEN_URI, sharing, key: `oauth:${id}` };
+  }
+
+  // B) service account
   const b64 = process.env.GOOGLE_SERVICE_ACCOUNT_B64;
   const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
-  if (!b64 && !raw) return { configured: false, reason: 'GOOGLE_SERVICE_ACCOUNT_B64 (or _JSON) is not set' };
+  if (!b64 && !raw) return { configured: false, reason: 'Google is not connected yet (no GOOGLE_OAUTH_* variables and no service-account key)' };
 
   let creds;
   try {
@@ -45,14 +69,13 @@ function loadConfig() {
   if (!creds.client_email || !creds.private_key) {
     return { configured: false, reason: 'the key is missing client_email / private_key — use a SERVICE ACCOUNT JSON key' };
   }
-  const sharing = (process.env.GOOGLE_DOC_SHARING || 'anyone').toLowerCase() === 'private' ? 'private' : 'anyone';
   return {
-    configured: true,
+    configured: true, mode: 'service',
     email: creds.client_email,
     privateKey: String(creds.private_key).replace(/\\n/g, '\n'),
     tokenUri: creds.token_uri || DEFAULT_TOKEN_URI,
     folderId: (process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim() || null,
-    sharing,
+    sharing, key: `sa:${creds.client_email}`,
   };
 }
 
@@ -60,34 +83,37 @@ const isConfigured = () => loadConfig().configured;
 
 function describe() {
   const c = loadConfig();
-  return c.configured
-    ? { configured: true, email: c.email, folderId: c.folderId, sharing: c.sharing }
-    : { configured: false, reason: c.reason };
+  if (!c.configured) return { configured: false, reason: c.reason };
+  return c.mode === 'oauth'
+    ? { configured: true, mode: 'oauth', folderName: FOLDER_NAME, sharing: c.sharing }
+    : { configured: true, mode: 'service', email: c.email, folderId: c.folderId, sharing: c.sharing };
 }
 
 // ── Auth (service account -> access token) ───────────────────
 const b64url = v => Buffer.from(v).toString('base64url');
 
 async function getAccessToken(cfg) {
-  if (tokenCache.token && tokenCache.key === cfg.email && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
+  if (tokenCache.token && tokenCache.key === cfg.key && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
 
-  const now = Math.floor(Date.now() / 1000);
-  const unsigned = `${b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64url(JSON.stringify({
-    iss: cfg.email, scope: SCOPE, aud: cfg.tokenUri, iat: now, exp: now + 3600 }))}`;
-  const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(cfg.privateKey).toString('base64url');
+  let params;
+  if (cfg.mode === 'oauth') {
+    params = new URLSearchParams({ grant_type: 'refresh_token', client_id: cfg.clientId, client_secret: cfg.clientSecret, refresh_token: cfg.refreshToken });
+  } else {
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = `${b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64url(JSON.stringify({
+      iss: cfg.email, scope: SCOPE, aud: cfg.tokenUri, iat: now, exp: now + 3600 }))}`;
+    const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(cfg.privateKey).toString('base64url');
+    params = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${unsigned}.${signature}` });
+  }
 
-  const res = await fetch(cfg.tokenUri, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${unsigned}.${signature}` }).toString(),
-  });
+  const res = await fetch(cfg.tokenUri, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: params.toString() });
   const body = await res.json().catch(() => ({}));
   if (!res.ok || !body.access_token) {
     const err = new Error(body.error_description || body.error || `token request failed (${res.status})`);
     err.status = res.status; err.code = body.error;
     throw err;
   }
-  tokenCache = { token: body.access_token, expiresAt: Date.now() + (body.expires_in || 3600) * 1000, key: cfg.email };
+  tokenCache = { token: body.access_token, expiresAt: Date.now() + (body.expires_in || 3600) * 1000, key: cfg.key };
   return body.access_token;
 }
 
@@ -105,15 +131,38 @@ async function call(url, options, tries = 2) {
 }
 
 // Turns Google's errors into something an admin can act on
-function explain(err) {
+function explain(err, mode) {
   const msg = String(err.message || '');
-  if (err.code === 'invalid_grant' || err.code === 'invalid_client' || /Invalid JWT|invalid_grant/i.test(msg)) return 'Google rejected the service-account key — re-create the JSON key and update the variable.';
+  const oauth = mode === 'oauth';
+  if (err.code === 'invalid_grant' || err.code === 'invalid_client' || err.code === 'unauthorized_client' || /Invalid JWT|invalid_grant/i.test(msg)) {
+    return oauth
+      ? 'Google no longer accepts the saved sign-in (the refresh token was revoked or expired). Redo the "get the token" step — and make sure the app is set to **In production**, not "Testing" (Testing tokens expire after 7 days).'
+      : 'Google rejected the service-account key — re-create the JSON key and update the variable.';
+  }
   if (/has not been used|is disabled|accessNotConfigured/i.test(msg) || err.reason === 'accessNotConfigured') return 'The Google Drive API is not enabled for the project — enable "Google Drive API" in Google Cloud.';
-  if (err.status === 404) return 'The Drive folder was not found — check GOOGLE_DRIVE_FOLDER_ID and share the folder with the service account email as Editor.';
-  if (/storage quota|quotaExceeded|storageQuotaExceeded/i.test(msg) || err.reason === 'storageQuotaExceeded') return 'The Drive storage is full — free some space, or create docs inside a folder owned by a normal Google account that is shared with the service account.';
-  if (err.status === 403) return 'Permission denied — share the Drive folder with the service account email as Editor.';
-  if (err.status === 401) return 'Google did not accept the credentials — check the key.';
+  if (/storage quota|quotaExceeded|storageQuotaExceeded/i.test(msg) || err.reason === 'storageQuotaExceeded') {
+    return oauth
+      ? 'Your Google Drive storage is full — free some space in Google Drive (the documents use YOUR storage).'
+      : 'A service account has no Drive storage of its own, so it cannot create documents on a normal Drive. Switch to "your own Google account" (run /googledocs status for the steps).';
+  }
+  if (err.status === 404) return oauth ? 'Google could not find the document folder — it may have been deleted; the bot will create a new one next time.' : 'The Drive folder was not found — check GOOGLE_DRIVE_FOLDER_ID and share the folder with the service account email as Editor.';
+  if (err.status === 403) return oauth ? 'Google refused the request — check that the sign-in was approved with access to Google Drive.' : 'Permission denied — share the Drive folder with the service account email as Editor.';
+  if (err.status === 401) return 'Google did not accept the credentials — check the key / token.';
   return msg;
+}
+
+// OAuth mode: the bot keeps its own folder "PW Defence Bot Documents" in the owner's Drive
+// (found by name, or created). Only files this app made are visible to it (scope drive.file).
+async function ensureFolder(token) {
+  if (folderCache) return folderCache;
+  const q = encodeURIComponent(`mimeType='application/vnd.google-apps.folder' and name='${FOLDER_NAME}' and trashed=false`);
+  const found = await call(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=1&spaces=drive`,
+    { method: 'GET', headers: { Authorization: `Bearer ${token}` } });
+  const list = (await found.json()).files || [];
+  if (list[0]?.id) return (folderCache = list[0].id);
+  const made = await call('https://www.googleapis.com/drive/v3/files?fields=id',
+    { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }) });
+  return (folderCache = (await made.json()).id);
 }
 
 // ── Create a Google Doc from designed HTML ───────────────────
@@ -124,8 +173,9 @@ async function createDocFromHtml(title, html) {
 
   try {
     const token = await getAccessToken(cfg);
+    const folderId = cfg.mode === 'oauth' ? await ensureFolder(token) : cfg.folderId;
     const boundary = `pwbot${crypto.randomBytes(8).toString('hex')}`;
-    const metadata = { name: String(title).slice(0, 200), mimeType: 'application/vnd.google-apps.document', ...(cfg.folderId ? { parents: [cfg.folderId] } : {}) };
+    const metadata = { name: String(title).slice(0, 200), mimeType: 'application/vnd.google-apps.document', ...(folderId ? { parents: [folderId] } : {}) };
     const body =
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
       `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n${html}\r\n--${boundary}--`;
@@ -145,9 +195,10 @@ async function createDocFromHtml(title, html) {
     }
     return { ok: true, id, shared, sharing: cfg.sharing, url: `https://docs.google.com/document/d/${id}/edit?usp=sharing` };
   } catch (err) {
+    if (err.status === 404) folderCache = null;           // our folder vanished: look it up / recreate next time
     logger.error(`Google Docs error: ${err.message}`);
-    return { ok: false, error: explain(err) };
+    return { ok: false, error: explain(err, cfg.mode) };
   }
 }
 
-module.exports = { isConfigured, describe, createDocFromHtml, _resetForTests: () => { tokenCache = { token: null, expiresAt: 0, key: null }; } };
+module.exports = { isConfigured, describe, createDocFromHtml, FOLDER_NAME, _resetForTests: () => { tokenCache = { token: null, expiresAt: 0, key: null }; folderCache = null; } };
